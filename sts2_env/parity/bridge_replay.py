@@ -639,11 +639,41 @@ def run_manager_to_bridge_state(run: RunManager) -> dict[str, Any]:
     raise ValueError(f"RunManager phase {phase!r} is not supported by the replay harness")
 
 
+ALLOWED_REPLAY_FACTORIES: frozenset[str] = frozenset({
+    "scripts.live_slice_factory:make_combat_from_slice",
+    "scripts.live_trace_factory:make_combat_from_trace",
+})
+_REPLAY_FACTORY_REGISTRY: dict[str, Callable[..., Any]] = {}
+
+
+def register_replay_factory(name: str, factory: Callable[..., Any]) -> None:
+    """Register a trusted in-process replay factory callable by identifier."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Replay factory name must be a non-empty string")
+    if not callable(factory):
+        raise TypeError(f"Replay factory {name!r} must be callable")
+    _REPLAY_FACTORY_REGISTRY[name] = factory
+
+
+def unregister_replay_factory(name: str) -> None:
+    """Remove a previously registered in-process replay factory."""
+    _REPLAY_FACTORY_REGISTRY.pop(name, None)
+
+
 def _resolve_factory(factory: str | Callable[..., Any]) -> Callable[..., Any]:
     if callable(factory):
         return factory
+    if not isinstance(factory, str):
+        raise TypeError(f"Replay factory must be a callable or allowlisted string identifier, got {type(factory).__name__}")
+    registered = _REPLAY_FACTORY_REGISTRY.get(factory)
+    if registered is not None:
+        return registered
+    if factory not in ALLOWED_REPLAY_FACTORIES:
+        raise ValueError(
+            f"Replay factory {factory!r} is not in the allowlist of approved factories"
+        )
     module_name, sep, attr_name = factory.partition(":")
-    if not sep:
+    if not sep or not module_name or not attr_name:
         raise ValueError("Factory path must use 'module:function' format")
     module = importlib.import_module(module_name)
     resolved = getattr(module, attr_name)
@@ -738,9 +768,10 @@ def compare_combat_replay(
     factory_kwargs = dict(factory_kwargs or {})
 
     if factory is None:
-        factory = resolved_trace.metadata.get("scenario_factory")
-    if factory is None:
-        raise ValueError("No combat factory provided for replay comparison")
+        raise ValueError(
+            "No combat factory provided for replay comparison; "
+            "metadata.scenario_factory is informational only and is not executed automatically"
+        )
     factory_fn = _resolve_factory(factory)
 
     combat = factory_fn(**factory_kwargs)
@@ -860,9 +891,10 @@ def compare_run_replay(
     factory_kwargs = dict(factory_kwargs or {})
 
     if factory is None:
-        factory = resolved_trace.metadata.get("scenario_factory")
-    if factory is None:
-        raise ValueError("No run factory provided for replay comparison")
+        raise ValueError(
+            "No run factory provided for replay comparison; "
+            "metadata.scenario_factory is informational only and is not executed automatically"
+        )
     factory_fn = _resolve_factory(factory)
 
     run = factory_fn(**factory_kwargs)

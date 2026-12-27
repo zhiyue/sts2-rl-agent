@@ -27,6 +27,10 @@ def _cmd_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
+    if not args.factory:
+        raise ValueError(
+            "No replay factory provided; pass --factory with an allowlisted factory identifier"
+        )
     mode = args.mode
     if mode is None:
         trace = load_replay_trace(args.trace)
@@ -94,8 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("trace", help="Path to replay JSON.")
     compare_parser.add_argument(
         "--factory",
-        default=None,
-        help="module:function factory override. Defaults to replay metadata scenario_factory.",
+        required=True,
+        help=(
+            "Allowlisted or registered replay factory identifier "
+            "(for example, scripts.live_slice_factory:make_combat_from_slice). "
+            "Replay metadata scenario_factory is informational only and is never executed."
+        ),
     )
     compare_parser.add_argument(
         "--mode",

@@ -9,6 +9,7 @@ from __future__ import annotations
 from importlib import import_module
 
 __all__ = [
+    "ALLOWED_REPLAY_FACTORIES",
     "BridgeReplayRecorder",
     "BridgeReplayStep",
     "BridgeReplayTrace",
@@ -18,7 +19,9 @@ __all__ = [
     "compare_combat_replay",
     "compare_run_replay",
     "load_replay_trace",
+    "register_replay_factory",
     "save_replay_trace",
+    "unregister_replay_factory",
 ]
 
 
