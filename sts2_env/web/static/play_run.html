@@ -242,6 +242,11 @@
       max-height: 38vh;
       overflow: auto;
     }
+    .inventory:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
     .pill {
       display: inline-flex;
       align-items: center;
@@ -305,8 +310,8 @@
     <aside class="actions">
       <h2>Actions</h2>
       <div class="action-list" id="actions"></div>
-      <h3>Deck</h3>
-      <div class="inventory" id="deck"></div>
+      <h3 id="deckHeading">Deck</h3>
+      <div class="inventory" id="deck" tabindex="0" role="region" aria-labelledby="deckHeading"></div>
       <h3>Potions</h3>
       <div id="potions"></div>
     </aside>
