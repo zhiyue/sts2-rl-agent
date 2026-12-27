@@ -82,7 +82,7 @@
     }
     h1 { font-size: 22px; }
     h2 { font-size: 18px; margin-bottom: 12px; }
-    h3 { font-size: 14px; color: var(--muted); margin: 18px 0 8px; }
+    h3, .side h2 { font-size: 14px; color: var(--muted); margin: 18px 0 8px; }
     .meta {
       display: grid;
       gap: 8px;
@@ -258,7 +258,7 @@
 </head>
 <body>
   <div class="app">
-    <aside class="side">
+    <aside class="side" aria-label="Run status">
       <h1>STS2 Full Run</h1>
       <div class="meta" id="summary"></div>
       <div class="new-run">
@@ -274,7 +274,7 @@
       </div>
       <div class="notice" id="last" role="status" aria-live="polite" aria-atomic="true">Loading...</div>
       <div class="alert" id="error" role="alert" aria-atomic="true"></div>
-      <h3>Relics</h3>
+      <h2>Relics</h2>
       <div id="relics"></div>
     </aside>
     <main class="main">
@@ -286,7 +286,7 @@
         <div id="screen"></div>
       </section>
     </main>
-    <aside class="actions">
+    <aside class="actions" aria-label="Actions and inventory">
       <h2>Actions</h2>
       <div class="action-list" id="actions"></div>
       <h3>Deck</h3>
@@ -322,6 +322,19 @@
       const str = String(value);
       if (node.dataset[key] !== str) {
         node.dataset[key] = str;
+      }
+    }
+
+    function setAttribute(node, name, value) {
+      if (value === null || value === undefined) {
+        if (node.hasAttribute(name)) {
+          node.removeAttribute(name);
+        }
+        return;
+      }
+      const str = String(value);
+      if (node.getAttribute(name) !== str) {
+        node.setAttribute(name, str);
       }
     }
 
@@ -764,13 +777,17 @@
                     key: cardKeys[i],
                     tag: "div",
                     update(row) {
+                      const labelId = `card-label-${card.index}`;
                       setClassName(row, "card-row");
+                      setAttribute(row, "role", "group");
+                      setAttribute(row, "aria-labelledby", labelId);
                       const actionKeys = makeUniqueKeys(card.actions, (action) => `target:${action.target}`);
                       reconcileChildren(row, [
                         {
                           key: "label",
                           tag: "span",
                           update(s) {
+                            setAttribute(s, "id", labelId);
                             setText(s, `${card.playable ? "●" : "○"} [${card.index}] ${card.name}`);
                           },
                         },
@@ -785,6 +802,7 @@
                                 tag: "button",
                                 update(btn) {
                                   setDatasetValue(btn, "action", action.action_index);
+                                  setAttribute(btn, "aria-describedby", labelId);
                                   setText(btn, action.target);
                                 },
                               })));
@@ -827,10 +845,20 @@
                     key: `potion:${potion.index}`,
                     tag: "div",
                     update(row) {
+                      const labelId = `potion-label-${potion.index}`;
                       setClassName(row, "item-row");
+                      setAttribute(row, "role", "group");
+                      setAttribute(row, "aria-labelledby", labelId);
                       const actionKeys = makeUniqueKeys(potion.actions, (action) => `target:${action.target}`);
                       reconcileChildren(row, [
-                        { key: "label", tag: "span", update(s) { setText(s, `[${potion.index}] ${potion.name}`); } },
+                        {
+                          key: "label",
+                          tag: "span",
+                          update(s) {
+                            setAttribute(s, "id", labelId);
+                            setText(s, `[${potion.index}] ${potion.name}`);
+                          },
+                        },
                         {
                           key: "actions",
                           tag: "span",
@@ -841,6 +869,7 @@
                               tag: "button",
                               update(btn) {
                                 setDatasetValue(btn, "action", action.action_index);
+                                setAttribute(btn, "aria-describedby", labelId);
                                 setText(btn, action.target);
                               },
                             })));
