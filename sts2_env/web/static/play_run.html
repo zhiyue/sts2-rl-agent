@@ -36,6 +36,17 @@
       cursor: pointer;
     }
     button:hover { border-color: var(--accent); }
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    #screenTitle:focus {
+      outline: 2px solid var(--accent);
+      outline-offset: 4px;
+      border-radius: 4px;
+    }
     button.primary {
       background: #705b22;
       border-color: #9b7d30;
@@ -101,6 +112,19 @@
       color: #e8d49a;
       min-height: 40px;
     }
+    .alert {
+      margin-top: 10px;
+      padding: 10px;
+      border: 1px solid var(--danger);
+      background: #331c1c;
+      border-radius: 6px;
+      color: #f6c4c4;
+    }
+    .alert:empty {
+      margin-top: 0;
+      padding: 0;
+      border: 0;
+    }
     .screen {
       min-height: calc(100vh - 32px);
       background: radial-gradient(circle at top, #292929 0, #1b1b1b 340px);
@@ -137,6 +161,12 @@
       border-radius: 6px;
     }
     .enemy-row.dead { opacity: .55; }
+    .row-actions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      justify-content: flex-end;
+    }
     .intent { color: var(--danger); font-weight: 700; }
     .muted { color: var(--muted); }
     .hand, .items, .sections, .paths {
@@ -239,14 +269,15 @@
         <input id="seed" inputmode="numeric" placeholder="Seed">
         <button class="primary" id="newRun">New Run</button>
       </div>
-      <div class="notice" id="last">Loading...</div>
+      <div class="notice" id="last" role="status" aria-live="polite" aria-atomic="true">Loading...</div>
+      <div class="alert" id="error" role="alert" aria-atomic="true"></div>
       <h3>Relics</h3>
       <div id="relics"></div>
     </aside>
     <main class="main">
       <section class="screen">
         <div class="topline">
-          <h2 id="screenTitle">Loading</h2>
+          <h2 id="screenTitle" tabindex="-1">Loading</h2>
           <div class="phase" id="phase"></div>
         </div>
         <div id="screen"></div>
@@ -263,6 +294,103 @@
   </div>
   <script>
     const $ = (id) => document.getElementById(id);
+    let lastScreenType = null;
+
+    function setText(node, value) {
+      const text = String(value ?? "");
+      if (node.textContent !== text) {
+        node.textContent = text;
+      }
+    }
+
+    function setClassName(node, className) {
+      if (node.className !== className) {
+        node.className = className;
+      }
+    }
+
+    function setDatasetValue(node, key, value) {
+      if (value === null || value === undefined) {
+        if (key in node.dataset) {
+          delete node.dataset[key];
+        }
+        return;
+      }
+      const str = String(value);
+      if (node.dataset[key] !== str) {
+        node.dataset[key] = str;
+      }
+    }
+
+    function showError(message) {
+      setText($("error"), message || "Request failed.");
+    }
+
+    function clearError() {
+      setText($("error"), "");
+    }
+
+    function reconcileChildren(container, specs) {
+      const existingByKey = new Map();
+      for (const child of Array.from(container.children)) {
+        const key = child.dataset.key;
+        if (key !== undefined && !existingByKey.has(key)) {
+          existingByKey.set(key, child);
+        } else {
+          child.remove();
+        }
+      }
+
+      const desiredKeys = new Set(specs.map((spec) => spec.key));
+      for (const [key, node] of existingByKey.entries()) {
+        if (!desiredKeys.has(key)) {
+          node.remove();
+          existingByKey.delete(key);
+        }
+      }
+
+      for (let i = 0; i < specs.length; i++) {
+        const spec = specs[i];
+        const desiredTag = spec.tag.toUpperCase();
+        let node = existingByKey.get(spec.key);
+        if (!node || node.tagName !== desiredTag) {
+          const replacement = document.createElement(spec.tag);
+          replacement.dataset.key = spec.key;
+          if (node) {
+            node.replaceWith(replacement);
+          }
+          node = replacement;
+          existingByKey.set(spec.key, node);
+        }
+        spec.update(node);
+
+        const currentAtIndex = container.children[i];
+        if (currentAtIndex !== node) {
+          container.insertBefore(node, currentAtIndex || null);
+        }
+      }
+    }
+
+    function makeUniqueKeys(items, baseKeyFn) {
+      const counts = new Map();
+      return items.map((item, index) => {
+        const base = baseKeyFn(item, index);
+        const occ = counts.get(base) || 0;
+        counts.set(base, occ + 1);
+        return `${base}#${occ}`;
+      });
+    }
+
+    function actionIdentityBaseKey(action) {
+      const kind = action.kind || "";
+      let label = String(action.label || "");
+      if (kind === "play_card") {
+        label = label.replace(/\s+from hand\[\d+\]/, "");
+      } else if (kind === "choose") {
+        label = label.replace(/\s+\[selected\]$/, "");
+      }
+      return `${kind}:${label}`;
+    }
 
     async function api(path, options = {}) {
       const response = await fetch(path, options);
@@ -271,23 +399,91 @@
     }
 
     async function loadState() {
-      render(await api("/api/state"));
+      try {
+        render(await api("/api/state"));
+      } catch (error) {
+        showError(error.message);
+      }
     }
 
     async function newRun() {
-      const seed = $("seed").value.trim();
-      const params = new URLSearchParams({ character: $("character").value });
-      if (seed) params.set("seed", seed);
-      render(await api(`/api/new?${params}`, { method: "POST" }));
+      try {
+        const seed = $("seed").value.trim();
+        const params = new URLSearchParams({ character: $("character").value });
+        if (seed) params.set("seed", seed);
+        render(await api(`/api/new?${params}`, { method: "POST" }));
+      } catch (error) {
+        showError(error.message);
+      }
     }
 
     async function takeAction(index) {
-      render(await api(`/api/action?index=${index}`, { method: "POST" }));
+      try {
+        render(await api(`/api/action?index=${index}`, { method: "POST" }));
+      } catch (error) {
+        showError(error.message);
+      }
     }
 
     function render(state) {
-      $("character").value = state.character;
-      $("summary").innerHTML = [
+      clearError();
+
+      const screenEl = $("screen");
+      const actionsEl = $("actions");
+      const prevActive = document.activeElement;
+      const focusContainer = prevActive && screenEl.contains(prevActive)
+        ? screenEl
+        : (prevActive && actionsEl.contains(prevActive) ? actionsEl : null);
+      let prevButtonIndex = -1;
+      if (focusContainer) {
+        const prevButtons = Array.from(focusContainer.querySelectorAll("button"));
+        prevButtonIndex = prevButtons.indexOf(prevActive);
+      }
+
+      if ($("character").value !== state.character) {
+        $("character").value = state.character;
+      }
+
+      reconcileSummary($("summary"), state);
+      setText(
+        $("last"),
+        state.last_description || (state.is_over ? (state.player_won ? "You win." : "You died.") : "Choose an action.")
+      );
+      setText($("phase"), state.phase_label);
+      setText($("screenTitle"), state.screen.title);
+
+      const screenChanged = lastScreenType !== null && state.screen.type !== lastScreenType;
+      renderScreen(screenEl, state.screen);
+      renderActions(actionsEl, state.actions);
+      reconcilePills($("relics"), state.relics, (r) => r);
+      reconcileDeck($("deck"), state.inventory.deck);
+      reconcilePills($("potions"), state.inventory.potions, (p) => p.name);
+
+      lastScreenType = state.screen.type;
+
+      if (screenChanged) {
+        $("screenTitle").focus();
+      } else if (focusContainer) {
+        if (prevActive && prevActive.isConnected && !prevActive.disabled) {
+          if (document.activeElement !== prevActive) {
+            prevActive.focus({ preventScroll: true });
+          }
+        } else {
+          const remainingButtons = Array.from(focusContainer.querySelectorAll("button:not([disabled])"));
+          if (remainingButtons.length > 0) {
+            const targetIndex = prevButtonIndex >= 0
+              ? Math.min(prevButtonIndex, remainingButtons.length - 1)
+              : 0;
+            remainingButtons[targetIndex].focus({ preventScroll: true });
+          } else {
+            $("screenTitle").focus();
+          }
+        }
+      }
+    }
+
+    function reconcileSummary(container, state) {
+      const rows = [
         ["Character", state.character],
         ["Seed", state.seed],
         ["Act", state.act],
@@ -295,133 +491,533 @@
         ["HP", state.hp],
         ["Gold", state.gold],
         ["Deck", state.deck_size],
-      ].map(([k, v]) => `<div class="stat"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`).join("");
-      $("last").textContent = state.last_description || (state.is_over ? (state.player_won ? "You win." : "You died.") : "Choose an action.");
-      $("phase").textContent = state.phase_label;
-      $("screenTitle").textContent = state.screen.title;
-      $("screen").innerHTML = renderScreen(state.screen);
-      $("actions").innerHTML = state.actions.map((action) => (
-        `<button data-action="${action.index}">${escapeHtml(action.label)}</button>`
-      )).join("");
-      for (const button of $("screen").querySelectorAll("button[data-action]")) {
-        button.addEventListener("click", () => takeAction(button.dataset.action));
-      }
-      for (const button of $("actions").querySelectorAll("button")) {
-        button.addEventListener("click", () => takeAction(button.dataset.action));
-      }
-      $("relics").innerHTML = state.relics.length ? state.relics.map((r) => `<span class="pill">${escapeHtml(r)}</span>`).join("") : `<span class="muted">None</span>`;
-      $("deck").innerHTML = state.inventory.deck.map((card) => `<div class="card-row">${escapeHtml(card)}</div>`).join("");
-      $("potions").innerHTML = state.inventory.potions.length ? state.inventory.potions.map((p) => `<span class="pill">${escapeHtml(p.name)}</span>`).join("") : `<span class="muted">None</span>`;
+      ];
+      reconcileChildren(container, rows.map(([label, value]) => ({
+        key: `stat:${label}`,
+        tag: "div",
+        update(el) {
+          setClassName(el, "stat");
+          reconcileChildren(el, [
+            { key: "label", tag: "span", update(span) { setText(span, label); } },
+            { key: "value", tag: "strong", update(strong) { setText(strong, value); } },
+          ]);
+        },
+      })));
     }
 
-    function renderScreen(screen) {
-      if (screen.type === "start") return `<div class="section">Choose a character and start a new run.</div>`;
-      if (screen.type === "combat") return renderCombat(screen);
-      if (screen.type === "map") return renderMap(screen);
-      if (screen.type === "shop") return renderShop(screen);
-      if (screen.type === "choice") return renderItems(screen.items, "items");
-      if (screen.type === "rest") return renderItems(screen.items, "items");
-      if (screen.type === "event") return renderItems(screen.items, "items");
-      if (screen.type === "reward" || screen.type === "boss_relic" || screen.type === "treasure") {
-        return renderItems(screen.items, "items");
+    function reconcilePills(container, items, labelFn) {
+      if (!items.length) {
+        reconcileChildren(container, [{
+          key: "empty",
+          tag: "span",
+          update(el) {
+            setClassName(el, "muted");
+            setText(el, "None");
+          },
+        }]);
+        return;
       }
-      return "";
+      const keys = makeUniqueKeys(items, (item) => `pill:${labelFn(item)}`);
+      reconcileChildren(container, items.map((item, i) => ({
+        key: keys[i],
+        tag: "span",
+        update(el) {
+          setClassName(el, "pill");
+          setText(el, labelFn(item));
+        },
+      })));
     }
 
-    function renderCombat(screen) {
-      const enemies = screen.enemies.map((enemy) => `
-        <div class="enemy-row ${enemy.alive ? "" : "dead"}">
-          <strong>[${enemy.index}] ${escapeHtml(enemy.name)}</strong>
-          <span>HP ${escapeHtml(enemy.hp)} · Block ${escapeHtml(enemy.block)}</span>
-          <span class="intent">${escapeHtml(enemy.intent)}</span>
-        </div>
-      `).join("");
-      const hand = screen.hand.map((card) => `
-        <div class="card-row">
-          <span>${card.playable ? "●" : "○"} [${card.index}] ${escapeHtml(card.name)}</span>
-          <span>${card.actions.map((action) => `<button data-action="${action.action_index}">${escapeHtml(action.target)}</button>`).join(" ") || `<span class="muted">${card.targeted ? "target" : ""}</span>`}</span>
-        </div>
-      `).join("");
-      const potions = screen.potions.map((potion) => `
-        <div class="item-row">
-          <span>[${potion.index}] ${escapeHtml(potion.name)}</span>
-          <span>${potion.actions.map((action) => `<button data-action="${action.action_index}">${escapeHtml(action.target)}</button>`).join(" ")}</span>
-        </div>
-      `).join("");
-      const endTurn = screen.end_turn_action_index === null || screen.end_turn_action_index === undefined
-        ? ""
-        : `<button data-action="${screen.end_turn_action_index}">End turn</button>`;
-      return `
-        <div class="combat-grid">
-          <div class="section"><h3>Player</h3><div>HP ${escapeHtml(screen.player.hp)} · Block ${escapeHtml(screen.player.block)} · Energy ${escapeHtml(screen.energy)}</div>${endTurn}</div>
-          <div class="section"><h3>Enemies</h3><div class="items">${enemies}</div></div>
-          <div class="section"><h3>Hand</h3><div class="hand">${hand}</div></div>
-          ${potions ? `<div class="section"><h3>Potions</h3><div class="items">${potions}</div></div>` : ""}
-          <div class="section"><h3>Piles</h3><div>Draw ${screen.piles.draw} · Discard ${screen.piles.discard} · Exhaust ${screen.piles.exhaust}</div></div>
-        </div>
-      `;
+    function reconcileDeck(container, deck) {
+      const keys = makeUniqueKeys(deck, (card) => `deck:${card}`);
+      reconcileChildren(container, deck.map((card, i) => ({
+        key: keys[i],
+        tag: "div",
+        update(el) {
+          setClassName(el, "card-row");
+          setText(el, card);
+        },
+      })));
     }
 
-    function renderMap(screen) {
+    function renderActions(container, actions) {
+      const keys = makeUniqueKeys(actions, actionIdentityBaseKey);
+      reconcileChildren(container, actions.map((action, i) => ({
+        key: keys[i],
+        tag: "button",
+        update(button) {
+          setDatasetValue(button, "action", action.index);
+          setText(button, action.label);
+        },
+      })));
+    }
+
+    function renderScreen(container, screen) {
+      if (screen.type === "start") {
+        reconcileChildren(container, [{
+          key: "screen:start",
+          tag: "div",
+          update(el) {
+            setClassName(el, "section");
+            setText(el, "Choose a character and start a new run.");
+          },
+        }]);
+        return;
+      }
+      if (screen.type === "combat") {
+        reconcileChildren(container, [{
+          key: "screen:combat",
+          tag: "div",
+          update(el) {
+            renderCombat(el, screen);
+          },
+        }]);
+        return;
+      }
+      if (screen.type === "map") {
+        reconcileChildren(container, [{
+          key: "screen:map",
+          tag: "div",
+          update(el) {
+            renderMap(el, screen);
+          },
+        }]);
+        return;
+      }
+      if (screen.type === "shop") {
+        reconcileChildren(container, [{
+          key: "screen:shop",
+          tag: "div",
+          update(el) {
+            renderShop(el, screen);
+          },
+        }]);
+        return;
+      }
+      if (
+        screen.type === "choice" ||
+        screen.type === "rest" ||
+        screen.type === "event" ||
+        screen.type === "reward" ||
+        screen.type === "boss_relic" ||
+        screen.type === "treasure"
+      ) {
+        reconcileChildren(container, [{
+          key: `screen:${screen.type}`,
+          tag: "div",
+          update(el) {
+            renderItems(el, screen.items, screen.type);
+          },
+        }]);
+        return;
+      }
+      reconcileChildren(container, []);
+    }
+
+    function renderCombat(container, screen) {
+      setClassName(container, "combat-grid");
+
+      const sections = [
+        {
+          key: "section:player",
+          tag: "div",
+          update(el) {
+            setClassName(el, "section");
+            const children = [
+              { key: "heading", tag: "h3", update(h3) { setText(h3, "Player"); } },
+              {
+                key: "stats",
+                tag: "div",
+                update(div) {
+                  setText(div, `HP ${screen.player.hp} · Block ${screen.player.block} · Energy ${screen.energy}`);
+                },
+              },
+            ];
+            if (screen.end_turn_action_index !== null && screen.end_turn_action_index !== undefined) {
+              children.push({
+                key: "combat:end_turn",
+                tag: "button",
+                update(btn) {
+                  setDatasetValue(btn, "action", screen.end_turn_action_index);
+                  setText(btn, "End turn");
+                },
+              });
+            }
+            reconcileChildren(el, children);
+          },
+        },
+        {
+          key: "section:enemies",
+          tag: "div",
+          update(el) {
+            setClassName(el, "section");
+            reconcileChildren(el, [
+              { key: "heading", tag: "h3", update(h3) { setText(h3, "Enemies"); } },
+              {
+                key: "list",
+                tag: "div",
+                update(listEl) {
+                  setClassName(listEl, "items");
+                  reconcileChildren(listEl, screen.enemies.map((enemy) => ({
+                    key: `enemy:${enemy.index}`,
+                    tag: "div",
+                    update(row) {
+                      setClassName(row, enemy.alive ? "enemy-row" : "enemy-row dead");
+                      reconcileChildren(row, [
+                        { key: "name", tag: "strong", update(s) { setText(s, `[${enemy.index}] ${enemy.name}`); } },
+                        { key: "hp", tag: "span", update(s) { setText(s, `HP ${enemy.hp} · Block ${enemy.block}`); } },
+                        {
+                          key: "intent",
+                          tag: "span",
+                          update(s) {
+                            setClassName(s, "intent");
+                            setText(s, enemy.intent);
+                          },
+                        },
+                      ]);
+                    },
+                  })));
+                },
+              },
+            ]);
+          },
+        },
+        {
+          key: "section:hand",
+          tag: "div",
+          update(el) {
+            setClassName(el, "section");
+            reconcileChildren(el, [
+              { key: "heading", tag: "h3", update(h3) { setText(h3, "Hand"); } },
+              {
+                key: "list",
+                tag: "div",
+                update(handEl) {
+                  setClassName(handEl, "hand");
+                  const cardKeys = makeUniqueKeys(screen.hand, (card) => `card:${card.name}`);
+                  reconcileChildren(handEl, screen.hand.map((card, i) => ({
+                    key: cardKeys[i],
+                    tag: "div",
+                    update(row) {
+                      setClassName(row, "card-row");
+                      const actionKeys = makeUniqueKeys(card.actions, (action) => `target:${action.target}`);
+                      reconcileChildren(row, [
+                        {
+                          key: "label",
+                          tag: "span",
+                          update(s) {
+                            setText(s, `${card.playable ? "●" : "○"} [${card.index}] ${card.name}`);
+                          },
+                        },
+                        {
+                          key: "actions",
+                          tag: "span",
+                          update(actionsSpan) {
+                            setClassName(actionsSpan, "row-actions");
+                            if (card.actions.length > 0) {
+                              reconcileChildren(actionsSpan, card.actions.map((action, j) => ({
+                                key: actionKeys[j],
+                                tag: "button",
+                                update(btn) {
+                                  setDatasetValue(btn, "action", action.action_index);
+                                  setText(btn, action.target);
+                                },
+                              })));
+                            } else {
+                              reconcileChildren(actionsSpan, [{
+                                key: "placeholder",
+                                tag: "span",
+                                update(s) {
+                                  setClassName(s, "muted");
+                                  setText(s, card.targeted ? "target" : "");
+                                },
+                              }]);
+                            }
+                          },
+                        },
+                      ]);
+                    },
+                  })));
+                },
+              },
+            ]);
+          },
+        },
+      ];
+
+      if (screen.potions.length > 0) {
+        sections.push({
+          key: "section:potions",
+          tag: "div",
+          update(el) {
+            setClassName(el, "section");
+            reconcileChildren(el, [
+              { key: "heading", tag: "h3", update(h3) { setText(h3, "Potions"); } },
+              {
+                key: "list",
+                tag: "div",
+                update(listEl) {
+                  setClassName(listEl, "items");
+                  reconcileChildren(listEl, screen.potions.map((potion) => ({
+                    key: `potion:${potion.index}`,
+                    tag: "div",
+                    update(row) {
+                      setClassName(row, "item-row");
+                      const actionKeys = makeUniqueKeys(potion.actions, (action) => `target:${action.target}`);
+                      reconcileChildren(row, [
+                        { key: "label", tag: "span", update(s) { setText(s, `[${potion.index}] ${potion.name}`); } },
+                        {
+                          key: "actions",
+                          tag: "span",
+                          update(actionsSpan) {
+                            setClassName(actionsSpan, "row-actions");
+                            reconcileChildren(actionsSpan, potion.actions.map((action, j) => ({
+                              key: actionKeys[j],
+                              tag: "button",
+                              update(btn) {
+                                setDatasetValue(btn, "action", action.action_index);
+                                setText(btn, action.target);
+                              },
+                            })));
+                          },
+                        },
+                      ]);
+                    },
+                  })));
+                },
+              },
+            ]);
+          },
+        });
+      }
+
+      sections.push({
+        key: "section:piles",
+        tag: "div",
+        update(el) {
+          setClassName(el, "section");
+          reconcileChildren(el, [
+            { key: "heading", tag: "h3", update(h3) { setText(h3, "Piles"); } },
+            {
+              key: "counts",
+              tag: "div",
+              update(div) {
+                setText(div, `Draw ${screen.piles.draw} · Discard ${screen.piles.discard} · Exhaust ${screen.piles.exhaust}`);
+              },
+            },
+          ]);
+        },
+      });
+
+      reconcileChildren(container, sections);
+    }
+
+    function renderMap(container, screen) {
       const columns = screen.columns && screen.columns.length ? screen.columns : [0];
       const mapColumns = `repeat(${columns.length}, minmax(82px, 1fr))`;
-      const rows = screen.rows.map((row) => {
-        const byCol = new Map(row.map((node) => [node.coord[0], node]));
-        const cells = columns.map((col) => {
-          const node = byCol.get(col);
-          if (!node) return `<div></div>`;
-          const classes = ["node", node.reachable ? "reachable" : "", node.visited ? "visited" : ""].join(" ");
-          const content = `<strong>(${node.coord[0]},${node.coord[1]})</strong><br>${escapeHtml(node.label)}`;
-          if (node.reachable) return `<button class="${classes}" data-action="${node.action_index}">${content}</button>`;
-          return `<div class="${classes}">${content}</div>`;
-        }).join("");
-        return `<div class="map-row" style="--map-columns: ${mapColumns}">${cells}</div>`;
-      }).join("");
-      const paths = screen.paths.map((path) => {
-        const next = path.next.map((node) => `(${node.coord[0]},${node.coord[1]}) ${escapeHtml(node.label)}`).join(", ");
-        return `<div class="path-row"><strong>(${path.coord[0]},${path.coord[1]}) ${escapeHtml(path.label)}</strong><span>${next}</span></div>`;
-      }).join("");
-      return `<div class="section"><h3>Current</h3>${screen.current ? `(${screen.current[0]},${screen.current[1]})` : "Start"}</div><h3>Map</h3><div class="map">${rows}</div><h3>Next Paths</h3><div class="paths">${paths}</div>`;
+
+      reconcileChildren(container, [
+        {
+          key: "map:current",
+          tag: "div",
+          update(el) {
+            setClassName(el, "section");
+            reconcileChildren(el, [
+              { key: "heading", tag: "h3", update(h3) { setText(h3, "Current"); } },
+              {
+                key: "coord",
+                tag: "div",
+                update(div) {
+                  setText(div, screen.current ? `(${screen.current[0]},${screen.current[1]})` : "Start");
+                },
+              },
+            ]);
+          },
+        },
+        { key: "map:heading", tag: "h3", update(h3) { setText(h3, "Map"); } },
+        {
+          key: "map:grid",
+          tag: "div",
+          update(mapEl) {
+            setClassName(mapEl, "map");
+            reconcileChildren(mapEl, screen.rows.map((row, rowIdx) => {
+              const rowY = row.length ? row[0].coord[1] : rowIdx;
+              const byCol = new Map(row.map((node) => [node.coord[0], node]));
+              return {
+                key: `row:${rowY}`,
+                tag: "div",
+                update(rowEl) {
+                  setClassName(rowEl, "map-row");
+                  if (rowEl.style.getPropertyValue("--map-columns") !== mapColumns) {
+                    rowEl.style.setProperty("--map-columns", mapColumns);
+                  }
+                  reconcileChildren(rowEl, columns.map((col) => {
+                    const node = byCol.get(col);
+                    if (!node) {
+                      return {
+                        key: `col:${col}`,
+                        tag: "div",
+                        update(cell) {
+                          setClassName(cell, "");
+                          reconcileChildren(cell, []);
+                        },
+                      };
+                    }
+                    const classes = ["node", node.reachable ? "reachable" : "", node.visited ? "visited" : ""]
+                      .filter(Boolean)
+                      .join(" ");
+                    return {
+                      key: `col:${col}`,
+                      tag: node.reachable ? "button" : "div",
+                      update(cell) {
+                        setClassName(cell, classes);
+                        setDatasetValue(cell, "action", node.reachable ? node.action_index : null);
+                        reconcileChildren(cell, [
+                          {
+                            key: "coord",
+                            tag: "strong",
+                            update(s) { setText(s, `(${node.coord[0]},${node.coord[1]})`); },
+                          },
+                          { key: "br", tag: "br", update() {} },
+                          {
+                            key: "label",
+                            tag: "span",
+                            update(s) { setText(s, node.label); },
+                          },
+                        ]);
+                      },
+                    };
+                  }));
+                },
+              };
+            }));
+          },
+        },
+        { key: "paths:heading", tag: "h3", update(h3) { setText(h3, "Next Paths"); } },
+        {
+          key: "map:paths",
+          tag: "div",
+          update(pathsEl) {
+            setClassName(pathsEl, "paths");
+            reconcileChildren(pathsEl, screen.paths.map((path) => ({
+              key: `path:${path.coord[0]},${path.coord[1]}`,
+              tag: "div",
+              update(row) {
+                setClassName(row, "path-row");
+                const next = path.next.map((node) => `(${node.coord[0]},${node.coord[1]}) ${node.label}`).join(", ");
+                reconcileChildren(row, [
+                  {
+                    key: "from",
+                    tag: "strong",
+                    update(s) { setText(s, `(${path.coord[0]},${path.coord[1]}) ${path.label}`); },
+                  },
+                  { key: "next", tag: "span", update(s) { setText(s, next); } },
+                ]);
+              },
+            })));
+          },
+        },
+      ]);
     }
 
-    function renderShop(screen) {
-      return `<div class="sections">${screen.sections.map((section) => `
-        <div class="section">
-          <h3>${escapeHtml(section.title)}</h3>
-          <div class="items">${section.items.map((item) => renderItemRow(item, item.sold ? "sold" : `${item.price}g`)).join("")}</div>
-        </div>
-      `).join("")}</div>`;
+    function renderShop(container, screen) {
+      setClassName(container, "sections");
+      reconcileChildren(container, screen.sections.map((section) => ({
+        key: `section:${section.title}`,
+        tag: "div",
+        update(sectionEl) {
+          setClassName(sectionEl, "section");
+          const itemKeys = makeUniqueKeys(section.items, (item) => `item:${section.title}:${item.name}`);
+          reconcileChildren(sectionEl, [
+            { key: "heading", tag: "h3", update(h3) { setText(h3, section.title); } },
+            {
+              key: "items",
+              tag: "div",
+              update(itemsEl) {
+                setClassName(itemsEl, "items");
+                reconcileChildren(itemsEl, section.items.map((item, i) => (
+                  makeItemRowSpec(
+                    itemKeys[i],
+                    item,
+                    item.sold ? "sold" : (item.price !== null && item.price !== undefined ? `${item.price}g` : "")
+                  )
+                )));
+              },
+            },
+          ]);
+        },
+      })));
     }
 
-    function renderItems(items) {
-      return `<div class="items">${items.map((item) => {
-        if (typeof item === "string") return `<div class="item-row">${escapeHtml(item)}</div>`;
-        return renderItemRow(item, item.description || "");
-      }).join("")}</div>`;
+    function renderItems(container, items, screenType) {
+      setClassName(container, "items");
+      const keys = makeUniqueKeys(items, (item) => {
+        if (typeof item === "string") return `text:${item}`;
+        if (
+          screenType === "choice" &&
+          (item.name === "Confirm" || item.name === "Skip") &&
+          typeof item.description === "string" &&
+          item.description.endsWith(" selected")
+        ) {
+          return "choice:confirm";
+        }
+        return `item:${item.name}`;
+      });
+      reconcileChildren(container, items.map((item, i) => {
+        if (typeof item === "string") {
+          return {
+            key: keys[i],
+            tag: "div",
+            update(el) {
+              setClassName(el, "item-row");
+              setText(el, item);
+            },
+          };
+        }
+        return makeItemRowSpec(keys[i], item, item.description || "");
+      }));
     }
 
-    function renderItemRow(item, detail) {
-      const content = `<span>${escapeHtml(item.name)}</span><span class="muted">${escapeHtml(detail || "")}</span>`;
-      if (item.action_index === null || item.action_index === undefined || item.sold || item.enabled === false) {
-        return `<div class="item-row">${content}</div>`;
-      }
-      return `<button class="item-row" data-action="${item.action_index}">${content}</button>`;
+    function makeItemRowSpec(key, item, detail) {
+      const interactive = !(
+        item.action_index === null ||
+        item.action_index === undefined ||
+        item.sold ||
+        item.enabled === false
+      );
+      return {
+        key,
+        tag: interactive ? "button" : "div",
+        update(el) {
+          setClassName(el, "item-row");
+          setDatasetValue(el, "action", interactive ? item.action_index : null);
+          reconcileChildren(el, [
+            { key: "name", tag: "span", update(s) { setText(s, item.name); } },
+            {
+              key: "detail",
+              tag: "span",
+              update(s) {
+                setClassName(s, "muted");
+                setText(s, detail || "");
+              },
+            },
+          ]);
+        },
+      };
     }
 
-    function escapeHtml(value) {
-      return String(value ?? "").replace(/[&<>"']/g, (char) => ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#39;",
-      }[char]));
+    function handleDelegatedActionClick(event) {
+      const button = event.target.closest("button[data-action]");
+      if (!button || !event.currentTarget.contains(button) || button.disabled) return;
+      const actionIndex = button.dataset.action;
+      if (actionIndex === undefined || actionIndex === "") return;
+      takeAction(actionIndex);
     }
 
+    $("screen").addEventListener("click", handleDelegatedActionClick);
+    $("actions").addEventListener("click", handleDelegatedActionClick);
     $("newRun").addEventListener("click", newRun);
-    loadState().catch((error) => {
-      $("last").textContent = error.message;
-    });
+    loadState();
   </script>
 </body>
 </html>
