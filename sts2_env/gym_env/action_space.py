@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from sts2_env.cards.registry import _CARD_TARGET_TYPE_HOOKS
 from sts2_env.core.combat import CombatState
 from sts2_env.core.creature import Creature
 from sts2_env.core.enums import PotionTargetType, TargetType
@@ -82,22 +83,28 @@ def get_action_mask(combat: CombatState, owner: Creature | None = None) -> np.nd
     mask[ACTION_END_TURN] = 1
 
     hand = owner_state.hand if owner_state is not None else combat.hand
+    alive_enemy_indices = [
+        j for j in range(min(len(combat.enemies), MAX_ENEMIES)) if combat.enemies[j].is_alive
+    ]
+    allies_count: int | None = None
     for i in range(min(len(hand), MAX_HAND_SIZE)):
         card = hand[i]
         if not combat.can_play_card(card):
             continue
 
-        target_type = card.target_type_for(acting_owner)
+        target_type = card.target_type_for(acting_owner) if card.card_id in _CARD_TARGET_TYPE_HOOKS else card.target_type
         if target_type in (TargetType.SELF, TargetType.NONE, TargetType.ALL_ENEMIES, TargetType.ALL_ALLIES):
             mask[1 + i] = 1
         elif target_type in (TargetType.ANY_ENEMY, TargetType.RANDOM_ENEMY):
-            for j in range(min(len(combat.enemies), MAX_ENEMIES)):
-                if combat.enemies[j].is_alive:
-                    mask[1 + MAX_HAND_SIZE + i * MAX_ENEMIES + j] = 1
+            base_idx = 1 + MAX_HAND_SIZE + i * MAX_ENEMIES
+            for j in alive_enemy_indices:
+                mask[base_idx + j] = 1
         elif target_type == TargetType.ANY_ALLY:
-            allies = combat.get_player_allies_of(acting_owner)
-            for j in range(min(len(allies), MAX_ENEMIES)):
-                mask[1 + MAX_HAND_SIZE + i * MAX_ENEMIES + j] = 1
+            if allies_count is None:
+                allies_count = min(len(combat.get_player_allies_of(acting_owner)), MAX_ENEMIES)
+            base_idx = 1 + MAX_HAND_SIZE + i * MAX_ENEMIES
+            for j in range(allies_count):
+                mask[base_idx + j] = 1
 
     if ACTION_SPACE_SIZE > POTION_ACTION_START:
         potions = owner_state.potions if owner_state is not None else combat.potions
