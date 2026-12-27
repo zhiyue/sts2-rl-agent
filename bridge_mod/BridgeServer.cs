@@ -34,8 +34,12 @@ public class BridgeServer
     private bool _running;
     private CancellationTokenSource? _cts;
 
+    public const int MaxLineBytes = 64 * 1024;
+    private const int MaxLoggedMessageChars = 256;
+
     private readonly byte[] _readBuffer = new byte[8192];
-    private string _readRemainder = "";
+    private readonly byte[] _lineBuffer = new byte[MaxLineBytes];
+    private int _lineLength;
 
     // Pending action response mechanism: when a handler sends state and waits
     // for a response, it sets _pendingAction. The read loop sets the result
@@ -242,8 +246,8 @@ public class BridgeServer
                     _stream = client.GetStream();
                     _stream.WriteTimeout = 5000;
                     _stream.ReadTimeout = 5000;
-                    _readRemainder = "";
                 }
+                _lineLength = 0;
 
                 await HandleClientAsync(ct);
             }
@@ -280,18 +284,71 @@ public class BridgeServer
                     break;
                 }
 
-                _readRemainder += Encoding.UTF8.GetString(_readBuffer, 0, bytesRead);
+                int offset = 0;
+                bool lineTooLong = false;
 
-                while (_readRemainder.Contains('\n'))
+                while (offset < bytesRead)
                 {
-                    int idx = _readRemainder.IndexOf('\n');
-                    string line = _readRemainder[..idx].Trim();
-                    _readRemainder = _readRemainder[(idx + 1)..];
+                    int newlineIdx = Array.IndexOf(
+                        _readBuffer, (byte)'\n', offset, bytesRead - offset);
+                    if (newlineIdx >= 0)
+                    {
+                        int segmentLen = newlineIdx - offset;
+                        if (_lineLength + segmentLen > MaxLineBytes)
+                        {
+                            Logger.Log(
+                                $"[BridgeServer] Disconnecting client: incoming line exceeded {MaxLineBytes} bytes.");
+                            _lineLength = 0;
+                            lineTooLong = true;
+                            break;
+                        }
 
-                    if (string.IsNullOrEmpty(line))
-                        continue;
+                        string rawLine;
+                        if (_lineLength == 0)
+                        {
+                            rawLine = Encoding.UTF8.GetString(_readBuffer, offset, segmentLen);
+                        }
+                        else
+                        {
+                            if (segmentLen > 0)
+                            {
+                                Buffer.BlockCopy(
+                                    _readBuffer, offset, _lineBuffer, _lineLength, segmentLen);
+                                _lineLength += segmentLen;
+                            }
+                            rawLine = Encoding.UTF8.GetString(_lineBuffer, 0, _lineLength);
+                            _lineLength = 0;
+                        }
 
-                    ProcessIncomingMessage(line);
+                        offset = newlineIdx + 1;
+
+                        string line = rawLine.Trim();
+                        if (string.IsNullOrEmpty(line))
+                            continue;
+
+                        ProcessIncomingMessage(line);
+                    }
+                    else
+                    {
+                        int remaining = bytesRead - offset;
+                        if (_lineLength + remaining > MaxLineBytes)
+                        {
+                            Logger.Log(
+                                $"[BridgeServer] Disconnecting client: incoming line exceeded {MaxLineBytes} bytes without newline.");
+                            _lineLength = 0;
+                            lineTooLong = true;
+                            break;
+                        }
+
+                        Buffer.BlockCopy(_readBuffer, offset, _lineBuffer, _lineLength, remaining);
+                        _lineLength += remaining;
+                        offset = bytesRead;
+                    }
+                }
+
+                if (lineTooLong)
+                {
+                    break;
                 }
             }
         }
@@ -302,6 +359,7 @@ public class BridgeServer
         }
         finally
         {
+            _lineLength = 0;
             CancelPendingAction("Client disconnected");
             DisconnectClient();
         }
@@ -361,7 +419,7 @@ public class BridgeServer
                     if (_pendingRequestId != null && requestId != _pendingRequestId)
                     {
                         Logger.Log(
-                            $"[BridgeServer] Dropping stale action for request_id={requestId ?? "null"}, expected {_pendingRequestId}");
+                            $"[BridgeServer] Dropping stale action for request_id={TruncateForLog(requestId ?? "null")}, expected {_pendingRequestId}");
                         return;
                     }
                 }
@@ -381,7 +439,15 @@ public class BridgeServer
         }
 
         // No pending action -- log and discard
-        Logger.Log($"[BridgeServer] Received action with no handler waiting: {json}");
+        Logger.Log(
+            $"[BridgeServer] Received action with no handler waiting: {TruncateForLog(json)}");
+    }
+
+    private static string TruncateForLog(string message, int maxLength = MaxLoggedMessageChars)
+    {
+        if (message.Length <= maxLength)
+            return message;
+        return $"{message[..maxLength]}... (truncated, {message.Length} chars total)";
     }
 
     private void CancelPendingAction(string reason)
