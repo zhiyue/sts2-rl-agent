@@ -85,6 +85,7 @@ Replay files are JSON with this structure:
 ```
 
 `initial_state` is the first actionable state seen from the real game.
+`metadata.scenario_factory` is informational only (displayed by `bridge_replay_cli show`) and is never automatically imported or executed during comparison.
 
 Each step stores:
 
@@ -143,14 +144,14 @@ The recorded trace will be written when the run ends or when the runner exits.
 
 ## Comparing Against the Simulator
 
-Build a deterministic factory that recreates the same combat setup:
+Build a deterministic factory that recreates the same combat setup, and pass it explicitly as a Python callable (or as an allowlisted/registered factory identifier such as `scripts.live_slice_factory:make_combat_from_slice`):
 
 ```python
 from sts2_env.parity.bridge_replay import compare_combat_replay
 
 result = compare_combat_replay(
     "artifacts/my_trace.json",
-    factory="my_module:make_combat",
+    factory=make_combat,
 )
 
 if not result.success:
@@ -165,19 +166,19 @@ from sts2_env.parity.bridge_replay import compare_run_replay
 
 result = compare_run_replay(
     "artifacts/map_or_reward_trace.json",
-    factory="my_module:make_run_manager",
+    factory=make_run_manager,
 )
 ```
 
-There is also a CLI helper:
+There is also a CLI helper (`--factory` is required for `compare` and must reference an allowlisted or registered factory; `metadata.scenario_factory` in the trace is informational only):
 
 ```bash
 python -m sts2_env.parity.bridge_replay_cli show artifacts/run_trace.json
 
 python -m sts2_env.parity.bridge_replay_cli compare \
-  artifacts/run_trace.json \
-  --mode run \
-  --factory my_module:make_run_manager
+  artifacts/combat_slice_001.json \
+  --mode combat \
+  --factory scripts.live_slice_factory:make_combat_from_slice
 ```
 
 `compare_combat_replay()`:

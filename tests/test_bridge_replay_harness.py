@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
+
+import pytest
 
 import sts2_env.powers  # noqa: F401
 import sts2_env.potions  # noqa: F401
@@ -20,16 +23,20 @@ from sts2_env.core.rng import Rng
 from sts2_env.events.act1 import TheLegendsWereTrue
 from sts2_env.monsters.act1_weak import create_shrinker_beetle
 from sts2_env.parity.bridge_replay import (
+    ALLOWED_REPLAY_FACTORIES,
     BridgeReplayRecorder,
     BridgeReplayStep,
     BridgeReplayTrace,
+    _resolve_factory,
     combat_state_to_bridge_state,
     compare_combat_replay,
     compare_run_replay,
     load_replay_trace,
     normalize_bridge_state,
+    register_replay_factory,
     run_manager_to_bridge_state,
     save_replay_trace,
+    unregister_replay_factory,
 )
 from sts2_env.parity.bridge_replay_cli import build_parser
 from sts2_env.potions.base import create_potion
@@ -752,9 +759,10 @@ def test_compare_run_replay_handles_boss_relic_pick_to_next_act_map():
 
 
 def test_bridge_replay_cli_show_and_compare(tmp_path: Path, capsys):
+    factory_id = "test_harness:make_basic_replay_combat"
     trace = BridgeReplayTrace(
         mode="combat",
-        metadata={"scenario_factory": "tests.test_bridge_replay_harness:make_basic_replay_combat"},
+        metadata={"scenario_factory": factory_id},
         initial_state=combat_state_to_bridge_state(make_basic_replay_combat()),
         steps=[],
     )
@@ -766,13 +774,140 @@ def test_bridge_replay_cli_show_and_compare(tmp_path: Path, capsys):
     assert show_args.func(show_args) == 0
     show_output = capsys.readouterr().out
     assert '"step_count": 0' in show_output
+    assert factory_id in show_output
+
+    register_replay_factory(factory_id, make_basic_replay_combat)
+    try:
+        compare_args = parser.parse_args([
+            "compare",
+            str(trace_path),
+            "--factory",
+            factory_id,
+        ])
+        assert compare_args.func(compare_args) == 0
+        compare_output = capsys.readouterr().out
+        assert "comparison: ok" in compare_output
+    finally:
+        unregister_replay_factory(factory_id)
+
+
+def test_compare_combat_replay_rejects_metadata_scenario_factory(tmp_path: Path, monkeypatch):
+    canary_dir = tmp_path / "canary"
+    canary_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(canary_dir))
+
+    imported: list[str] = []
+    real_import_module = importlib.import_module
+
+    def tracking_import(name: str, package: str | None = None):
+        imported.append(name)
+        return real_import_module(name, package)
+
+    trace = BridgeReplayTrace(
+        mode="combat",
+        metadata={"scenario_factory": "tempfile:mkdtemp"},
+        initial_state=combat_state_to_bridge_state(make_basic_replay_combat()),
+        steps=[],
+    )
+    trace_path = save_replay_trace(trace, tmp_path / "combat_untrusted.json")
+
+    monkeypatch.setattr(importlib, "import_module", tracking_import)
+
+    with pytest.raises(ValueError, match="No combat factory provided"):
+        compare_combat_replay(trace_path)
+
+    with pytest.raises(ValueError, match="not in the allowlist"):
+        compare_combat_replay(trace_path, factory="tempfile:mkdtemp")
+
+    assert imported == []
+    assert list(canary_dir.iterdir()) == []
+
+
+def test_compare_run_replay_rejects_metadata_scenario_factory(tmp_path: Path, monkeypatch):
+    canary_dir = tmp_path / "canary"
+    canary_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(canary_dir))
+
+    imported: list[str] = []
+    real_import_module = importlib.import_module
+
+    def tracking_import(name: str, package: str | None = None):
+        imported.append(name)
+        return real_import_module(name, package)
+
+    trace = BridgeReplayTrace(
+        mode="run",
+        metadata={"scenario_factory": "tempfile:mkdtemp"},
+        initial_state=run_manager_to_bridge_state(make_basic_replay_run()),
+        steps=[],
+    )
+    trace_path = save_replay_trace(trace, tmp_path / "run_untrusted.json")
+
+    monkeypatch.setattr(importlib, "import_module", tracking_import)
+
+    with pytest.raises(ValueError, match="No run factory provided"):
+        compare_run_replay(trace_path)
+
+    with pytest.raises(ValueError, match="not in the allowlist"):
+        compare_run_replay(trace_path, factory="tempfile:mkdtemp")
+
+    assert imported == []
+    assert list(canary_dir.iterdir()) == []
+
+
+def test_bridge_replay_cli_compare_rejects_missing_and_disallowed_factory(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+):
+    canary_dir = tmp_path / "canary"
+    canary_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(canary_dir))
+
+    trace = BridgeReplayTrace(
+        mode="combat",
+        metadata={"scenario_factory": "tempfile:mkdtemp"},
+        initial_state=combat_state_to_bridge_state(make_basic_replay_combat()),
+        steps=[],
+    )
+    trace_path = save_replay_trace(trace, tmp_path / "cli_untrusted.json")
+    parser = build_parser()
+
+    show_args = parser.parse_args(["show", str(trace_path)])
+    assert show_args.func(show_args) == 0
+    show_output = capsys.readouterr().out
+    assert "tempfile:mkdtemp" in show_output
+    assert list(canary_dir.iterdir()) == []
+
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["compare", str(trace_path)])
+    assert exc_info.value.code != 0
+    assert list(canary_dir.iterdir()) == []
 
     compare_args = parser.parse_args([
         "compare",
         str(trace_path),
         "--factory",
-        "tests.test_bridge_replay_harness:make_basic_replay_combat",
+        "tempfile:mkdtemp",
     ])
-    assert compare_args.func(compare_args) == 0
-    compare_output = capsys.readouterr().out
-    assert "comparison: ok" in compare_output
+    with pytest.raises(ValueError, match="not in the allowlist"):
+        compare_args.func(compare_args)
+    assert list(canary_dir.iterdir()) == []
+
+
+def test_resolve_factory_supports_callable_registered_and_allowlisted():
+    assert _resolve_factory(make_basic_replay_combat) is make_basic_replay_combat
+
+    assert "scripts.live_slice_factory:make_combat_from_slice" in ALLOWED_REPLAY_FACTORIES
+    resolved = _resolve_factory("scripts.live_slice_factory:make_combat_from_slice")
+    assert callable(resolved)
+
+    custom_id = "test_harness:custom_combat"
+    register_replay_factory(custom_id, make_basic_replay_combat)
+    try:
+        assert _resolve_factory(custom_id) is make_basic_replay_combat
+    finally:
+        unregister_replay_factory(custom_id)
+
+    with pytest.raises(ValueError, match="not in the allowlist"):
+        _resolve_factory(custom_id)
