@@ -248,6 +248,11 @@ class STS2RunEnv(gymnasium.Env):
         as a loss.
     render_mode : str or None
         ``"ansi"`` for text rendering.
+    include_action_mask_in_info : bool
+        If ``True`` (default), include ``"action_mask"`` in the ``info`` dict
+        returned by ``reset()`` and ``step()``. Set to ``False`` when using
+        ``ActionMasker`` / ``MaskablePPO`` loops that query ``action_masks()``
+        directly, avoiding redundant mask computation and serialization.
 
     Notes
     -----
@@ -273,6 +278,7 @@ class STS2RunEnv(gymnasium.Env):
         max_steps: int = DEFAULT_MAX_STEPS,
         max_combat_turns: int = DEFAULT_MAX_COMBAT_TURNS,
         render_mode: str | None = None,
+        include_action_mask_in_info: bool = True,
     ):
         super().__init__()
 
@@ -289,6 +295,7 @@ class STS2RunEnv(gymnasium.Env):
         self.max_steps = max_steps
         self.max_combat_turns = max_combat_turns
         self.render_mode = render_mode
+        self.include_action_mask_in_info = include_action_mask_in_info
 
         # Mutable state -- set during reset()
         self._mgr: RunManager | None = None
@@ -772,7 +779,9 @@ class STS2RunEnv(gymnasium.Env):
 
     def _build_info(self) -> dict[str, Any]:
         """Build the ``info`` dict returned by ``reset()`` and ``step()``."""
-        info: dict[str, Any] = {"action_mask": self.action_masks()}
+        info: dict[str, Any] = {}
+        if self.include_action_mask_in_info:
+            info["action_mask"] = self.action_masks()
         if self._mgr is not None:
             rs = self._mgr.run_state
             info.update({

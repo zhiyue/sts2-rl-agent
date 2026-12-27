@@ -813,3 +813,112 @@ class TestEpisodeEndContract:
         obs, reward, terminated, truncated, info = env.step(0)
         assert terminated is False
         assert truncated is False
+
+
+class TestIncludeActionMaskInInfo:
+    """Test include_action_mask_in_info opt-out flag on STS2RunEnv."""
+
+    _EXPECTED_META_KEYS = (
+        "phase", "act", "floor", "hp", "max_hp", "gold",
+        "deck_size", "relics", "step",
+    )
+
+    def test_false_omits_action_mask_but_keeps_metadata(self):
+        env = STS2RunEnv(
+            character_id="Ironclad",
+            max_steps=50,
+            include_action_mask_in_info=False,
+        )
+        assert env.include_action_mask_in_info is False
+        obs, info = env.reset(seed=42)
+        assert "action_mask" not in info
+        for key in self._EXPECTED_META_KEYS:
+            assert key in info, f"Missing metadata key {key} on reset"
+
+        mask = env.action_masks()
+        action = int(np.where(mask == 1)[0][0])
+        obs, reward, terminated, truncated, info = env.step(action)
+        assert "action_mask" not in info
+        for key in self._EXPECTED_META_KEYS:
+            assert key in info, f"Missing metadata key {key} on step"
+
+    def test_false_action_masks_identical_to_default_mode(self):
+        env_default = STS2RunEnv(
+            character_id="Ironclad",
+            max_steps=40,
+            include_action_mask_in_info=True,
+        )
+        env_no_info = STS2RunEnv(
+            character_id="Ironclad",
+            max_steps=40,
+            include_action_mask_in_info=False,
+        )
+
+        obs_d, info_d = env_default.reset(seed=42)
+        obs_n, info_n = env_no_info.reset(seed=42)
+        np.testing.assert_array_equal(obs_d, obs_n)
+        assert "action_mask" in info_d
+        assert "action_mask" not in info_n
+
+        rng = np.random.RandomState(42)
+        done = False
+        steps = 0
+        while not done and steps < 25:
+            mask_d = env_default.action_masks()
+            mask_n = env_no_info.action_masks()
+            np.testing.assert_array_equal(mask_d, mask_n)
+            np.testing.assert_array_equal(mask_d, info_d["action_mask"])
+
+            action = int(rng.choice(np.where(mask_n == 1)[0]))
+            obs_d, r_d, term_d, trunc_d, info_d = env_default.step(action)
+            obs_n, r_n, term_n, trunc_n, info_n = env_no_info.step(action)
+            np.testing.assert_array_equal(obs_d, obs_n)
+            assert r_d == r_n
+            assert term_d == term_n
+            assert trunc_d == trunc_n
+            assert "action_mask" not in info_n
+            for key in self._EXPECTED_META_KEYS:
+                assert info_d[key] == info_n[key]
+            done = term_n or trunc_n
+            steps += 1
+
+    def test_action_masks_called_once_per_step_when_disabled(self):
+        """ActionMasker-style loop calls action_masks() once per step when disabled vs twice by default."""
+
+        def run_masked_loop(include_in_info: bool) -> tuple[int, int]:
+            env = STS2RunEnv(
+                character_id="Ironclad",
+                max_steps=40,
+                include_action_mask_in_info=include_in_info,
+            )
+            call_count = 0
+            orig_action_masks = env.action_masks
+
+            def counting_action_masks():
+                nonlocal call_count
+                call_count += 1
+                return orig_action_masks()
+
+            env.action_masks = counting_action_masks
+            rng = np.random.RandomState(123)
+            env.reset(seed=42)
+            steps = 0
+            done = False
+            while not done and steps < 25:
+                mask = env.action_masks()
+                action = int(rng.choice(np.where(mask == 1)[0]))
+                _, _, terminated, truncated, _ = env.step(action)
+                done = terminated or truncated
+                steps += 1
+            return steps, call_count
+
+        steps_default, calls_default = run_masked_loop(include_in_info=True)
+        steps_disabled, calls_disabled = run_masked_loop(include_in_info=False)
+
+        assert steps_default == steps_disabled
+        assert steps_disabled > 0
+        # Default: 1 call on reset + 2 calls per step (action_masks + _build_info)
+        assert calls_default == 2 * steps_default + 1
+        # Disabled: 0 calls on reset + 1 call per step (action_masks only)
+        assert calls_disabled == steps_disabled
+

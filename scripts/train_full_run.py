@@ -52,6 +52,7 @@ def make_masked_env(seed: int, act_count: int = 1, reward_shaping: bool = True):
             act_count=act_count,
             reward_shaping=reward_shaping,
             max_steps=2000,
+            include_action_mask_in_info=False,
         )
         env = ActionMasker(env, mask_fn)
         return env
@@ -161,7 +162,12 @@ def evaluate(model, act_count: int = 1, n_episodes: int = 100):
         return env.action_masks()
 
     env = ActionMasker(
-        STS2RunEnv(act_count=act_count, reward_shaping=False, max_steps=2000),
+        STS2RunEnv(
+            act_count=act_count,
+            reward_shaping=False,
+            max_steps=2000,
+            include_action_mask_in_info=False,
+        ),
         mask_fn,
     )
 
