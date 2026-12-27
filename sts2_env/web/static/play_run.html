@@ -69,6 +69,9 @@
     .side, .main, .actions {
       padding: 16px;
     }
+    .main {
+      min-width: 0;
+    }
     .side, .actions {
       background: #1f1f1f;
       border-color: var(--line);
@@ -129,6 +132,7 @@
       overflow: hidden;
     }
     .screen {
+      min-width: 0;
       min-height: calc(100vh - 32px);
       background: radial-gradient(circle at top, #292929 0, #1b1b1b 340px);
       border: 1px solid var(--line);
@@ -181,6 +185,10 @@
       gap: 6px;
       overflow-x: auto;
       padding: 4px 4px 8px;
+    }
+    .map:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
     .map-row {
       display: grid;
@@ -244,7 +252,7 @@
     }
     @media (max-width: 980px) {
       .app {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
       .side, .actions {
         border: 0;
@@ -880,7 +888,6 @@
     function renderMap(container, screen) {
       const columns = screen.columns && screen.columns.length ? screen.columns : [0];
       const mapColumns = `repeat(${columns.length}, minmax(82px, 1fr))`;
-
       reconcileChildren(container, [
         {
           key: "map:current",
@@ -905,6 +912,15 @@
           tag: "div",
           update(mapEl) {
             setClassName(mapEl, "map");
+            if (mapEl.getAttribute("tabindex") !== "0") {
+              mapEl.setAttribute("tabindex", "0");
+            }
+            if (mapEl.getAttribute("role") !== "region") {
+              mapEl.setAttribute("role", "region");
+            }
+            if (mapEl.getAttribute("aria-label") !== "Act map") {
+              mapEl.setAttribute("aria-label", "Act map");
+            }
             reconcileChildren(mapEl, screen.rows.map((row, rowIdx) => {
               const rowY = row.length ? row[0].coord[1] : rowIdx;
               const byCol = new Map(row.map((node) => [node.coord[0], node]));

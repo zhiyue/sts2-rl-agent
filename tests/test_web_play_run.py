@@ -1,12 +1,14 @@
 """Tests for the local full-run web UI state surface."""
 
+import re
+
 import sts2_env.events  # noqa: F401
 
 from sts2_env.core.enums import RoomType
 from sts2_env.potions.base import create_potion
 from sts2_env.run.events import get_event
 from sts2_env.run.run_manager import RunManager
-from sts2_env.web.play_run import RunSession, serialize_run
+from sts2_env.web.play_run import STATIC_DIR, RunSession, serialize_run
 
 
 FULL_RUN_FLOW_SEED = 123
@@ -387,9 +389,31 @@ def test_web_session_can_continue_to_second_map_node_after_rewards() -> None:
     assert state["floor"] == 2
 
 
-def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
-    from sts2_env.web.play_run import STATIC_DIR
+def test_play_run_html_constrains_mobile_grid_and_supports_keyboard_map_scroll() -> None:
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
 
+    mobile_media_match = re.search(
+        r"@media\s*\(max-width:\s*980px\)\s*\{(?P<body>.*)\}",
+        html,
+        re.DOTALL,
+    )
+    assert mobile_media_match is not None
+    mobile_css = mobile_media_match.group("body")
+    assert re.search(
+        r"\.app\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)",
+        mobile_css,
+        re.DOTALL,
+    )
+    assert re.search(r"\.main\s*\{[^}]*min-width:\s*0", html, re.DOTALL)
+    assert re.search(r"\.screen\s*\{[^}]*min-width:\s*0", html, re.DOTALL)
+    assert re.search(r"\.map:focus-visible\s*\{[^}]*outline:", html, re.DOTALL)
+    assert 'setClassName(mapEl, "map")' in html
+    assert 'mapEl.setAttribute("tabindex", "0")' in html
+    assert 'mapEl.setAttribute("role", "region")' in html
+    assert 'mapEl.setAttribute("aria-label", "Act map")' in html
+
+
+def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
     html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
 
     assert 'id="last" role="status" aria-live="polite" aria-atomic="true"' in html
