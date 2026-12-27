@@ -6,6 +6,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from sts2_env.cards.registry import (
+    card_target_type_for,
+    is_card_playable,
+    should_play_card_from_hand,
+)
 from sts2_env.core.card_pools import (
     CHARACTER_CARD_POOLS_BY_ID,
     SHARED_CARD_POOLS_BY_ID,
@@ -253,8 +258,6 @@ class CardInstance:
         return reference_has_custom_target_type(self.card_id)
 
     def is_playable_by_card_logic(self, owner_state: object, combat: object, owner: object) -> bool:
-        from sts2_env.cards.registry import is_card_playable
-
         return is_card_playable(self, owner_state, combat, owner)
 
     def allows_hand_card_play(
@@ -266,13 +269,9 @@ class CardInstance:
         *,
         is_auto_play: bool = False,
     ) -> bool:
-        from sts2_env.cards.registry import should_play_card_from_hand
-
         return should_play_card_from_hand(self, card, owner_state, combat, owner, is_auto_play)
 
     def target_type_for(self, owner: object) -> TargetType:
-        from sts2_env.cards.registry import card_target_type_for
-
         return card_target_type_for(self, owner, self.target_type)
 
     @property

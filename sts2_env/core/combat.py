@@ -37,6 +37,9 @@ from sts2_env.cards.factory import (
     eligible_transform_cards,
 )
 from sts2_env.cards.registry import (
+    _CARD_PLAYABILITY_HOOKS,
+    _CARD_SHOULD_PLAY_HOOKS,
+    _CARD_TARGET_TYPE_HOOKS,
     fire_card_after_auto_post_play,
     fire_card_after_card_entered_combat,
     fire_card_after_card_played,
@@ -66,14 +69,14 @@ from sts2_env.core.enums import (
     TargetType,
     ValueProp,
 )
+from sts2_env.core.hooks import should_play
 from sts2_env.core.rng import INT_MAX, Rng
 from sts2_env.core.selection import CardChoiceOption, PendingCardChoice
 from sts2_env.potions.base import PotionInstance
-from sts2_env.relics.base import RelicId
+from sts2_env.relics.base import RelicId, RelicInstance
 
 if TYPE_CHECKING:
     from sts2_env.monsters.state_machine import MonsterAI
-    from sts2_env.relics.base import RelicId, RelicInstance
     from sts2_env.run.run_state import PlayerState
 
 
@@ -81,6 +84,8 @@ _NO_CARD_PLAY_FILTER = object()
 _NO_CARD_FILTER = object()
 
 _STUNNED_MOVE_ID = "STUNNED"
+_BASE_RELIC_MODIFY_CARD_COST = RelicInstance.modify_card_cost
+_BASE_RELIC_MODIFY_STAR_COST = RelicInstance.modify_star_cost
 
 
 @dataclass(frozen=True)
@@ -1160,109 +1165,139 @@ class CombatState:
 
     def can_play_card(self, card: CardInstance) -> bool:
         """Check whether a card can be played right now."""
-        from sts2_env.core.hooks import should_play
-
-        owner = getattr(card, "owner", None) or self.player
-        if getattr(card, "owner", None) is None:
+        owner = getattr(card, "owner", None)
+        if owner is None:
+            owner = self.player
             card.owner = owner
-        owner_state = self.combat_player_state_for(owner) or self.current_player_state
         if self.is_over:
             return False
         if self.pending_choice is not None:
             return False
         if card.is_unplayable:
             return False
-        if not should_play(card, self):
-            return False
-
-        if not card.is_playable_by_card_logic(owner_state, self, owner):
-            return False
-        if any(not hand_card.allows_hand_card_play(card, owner_state, self, owner) for hand_card in owner_state.hand):
-            return False
-        target_type = card.target_type_for(owner)
-        if target_type == TargetType.ANY_ALLY and not self.get_player_allies_of(owner):
-            return False
+        owner_state = self.combat_player_state_for(owner) or self.current_player_state
         if self.modified_star_cost(owner, card) > owner_state.stars:
             return False
         if not card.has_energy_cost_x and self.modified_card_cost(owner, card) > owner_state.energy:
             return False
-        if card.card_type == CardType.STATUS:
-            return not card.is_unplayable
+        if not should_play(card, self):
+            return False
+
+        if card.card_id in _CARD_PLAYABILITY_HOOKS and not card.is_playable_by_card_logic(owner_state, self, owner):
+            return False
+        for hand_card in owner_state.hand:
+            if hand_card.card_id in _CARD_SHOULD_PLAY_HOOKS and not hand_card.allows_hand_card_play(
+                card, owner_state, self, owner
+            ):
+                return False
+        target_type = card.target_type_for(owner) if card.card_id in _CARD_TARGET_TYPE_HOOKS else card.target_type
+        if target_type == TargetType.ANY_ALLY and not self.get_player_allies_of(owner):
+            return False
         return True
 
     def can_auto_play_card(self, card: CardInstance) -> bool:
         """Check whether a card can be auto-played without spending resources."""
-        from sts2_env.core.hooks import should_play
-
-        owner = getattr(card, "owner", None) or self.player
-        if getattr(card, "owner", None) is None:
+        owner = getattr(card, "owner", None)
+        if owner is None:
+            owner = self.player
             card.owner = owner
-        owner_state = self.combat_player_state_for(owner) or self.current_player_state
         if self.is_over:
             return False
         if card.is_unplayable:
             return False
         if not should_play(card, self):
             return False
-        return all(
-            hand_card.allows_hand_card_play(
+        owner_state = self.combat_player_state_for(owner) or self.current_player_state
+        for hand_card in owner_state.hand:
+            if hand_card.card_id in _CARD_SHOULD_PLAY_HOOKS and not hand_card.allows_hand_card_play(
                 card,
                 owner_state,
                 self,
                 owner,
                 is_auto_play=True,
-            )
-            for hand_card in owner_state.hand
-        )
+            ):
+                return False
+        return True
 
     def modified_card_cost(self, owner: Creature, card: CardInstance) -> int:
         if getattr(card, "owner", None) is None:
             card.owner = owner
-        cost = max(0, card.cost)
+        cost = card.cost
+        if cost < 0:
+            cost = 0
         if card.has_energy_cost_x:
             return cost
-        for power in owner.powers.values():
-            modify_card_cost = getattr(power, "modify_card_cost", None)
-            if not callable(modify_card_cost):
-                continue
-            modified = modify_card_cost(owner, card)
-            if modified is not None:
-                cost = max(0, int(modified))
-        for relic in self.relics_for_creature(owner):
-            modify_card_cost = getattr(relic, "modify_card_cost", None)
-            if not callable(modify_card_cost):
-                continue
-            modified = modify_card_cost(owner, card, self)
-            if modified is not None:
-                cost = max(0, int(modified))
+        powers = owner.powers
+        relics = self.relics_for_creature(owner)
+        if not powers and not relics:
+            return cost
+        if powers:
+            for power in powers.values():
+                modify_card_cost = getattr(power, "modify_card_cost", None)
+                if modify_card_cost is None or not callable(modify_card_cost):
+                    continue
+                modified = modify_card_cost(owner, card)
+                if modified is not None:
+                    modified_int = int(modified)
+                    cost = modified_int if modified_int > 0 else 0
+        if relics:
+            for relic in relics:
+                if (
+                    getattr(type(relic), "modify_card_cost", None) is _BASE_RELIC_MODIFY_CARD_COST
+                    and "modify_card_cost" not in relic.__dict__
+                ):
+                    continue
+                modify_card_cost = getattr(relic, "modify_card_cost", None)
+                if modify_card_cost is None or not callable(modify_card_cost):
+                    continue
+                modified = modify_card_cost(owner, card, self)
+                if modified is not None:
+                    modified_int = int(modified)
+                    cost = modified_int if modified_int > 0 else 0
         return cost
 
     def modified_star_cost(self, owner: Creature, card: CardInstance) -> int:
         if getattr(card, "owner", None) is None:
             card.owner = owner
-        cost = max(
-            0,
-            int(
-                card.combat_vars.get(
+        combat_vars = card.combat_vars
+        if combat_vars:
+            cost = int(
+                combat_vars.get(
                     "_turn_star_cost_override",
-                    card.combat_vars.get("_combat_star_cost_override", card.star_cost),
+                    combat_vars.get("_combat_star_cost_override", card.star_cost),
                 )
-            ),
-        )
-        for power in owner.powers.values():
-            modify_star_cost = getattr(power, "modify_star_cost", None)
-            if not callable(modify_star_cost):
-                continue
-            modified = modify_star_cost(owner, card)
-            if modified is not None:
-                cost = max(0, int(modified))
-        for relic in self.relics_for_creature(owner):
-            modify_star_cost = getattr(relic, "modify_star_cost", None)
-            if not callable(modify_star_cost):
-                continue
-            modified = modify_star_cost(owner, card, self)
-            if modified is not None:
-                cost = max(0, int(modified))
+            )
+        else:
+            cost = card.star_cost
+        if cost < 0:
+            cost = 0
+        powers = owner.powers
+        relics = self.relics_for_creature(owner)
+        if not powers and not relics:
+            return cost
+        if powers:
+            for power in powers.values():
+                modify_star_cost = getattr(power, "modify_star_cost", None)
+                if modify_star_cost is None or not callable(modify_star_cost):
+                    continue
+                modified = modify_star_cost(owner, card)
+                if modified is not None:
+                    modified_int = int(modified)
+                    cost = modified_int if modified_int > 0 else 0
+        if relics:
+            for relic in relics:
+                if (
+                    getattr(type(relic), "modify_star_cost", None) is _BASE_RELIC_MODIFY_STAR_COST
+                    and "modify_star_cost" not in relic.__dict__
+                ):
+                    continue
+                modify_star_cost = getattr(relic, "modify_star_cost", None)
+                if modify_star_cost is None or not callable(modify_star_cost):
+                    continue
+                modified = modify_star_cost(owner, card, self)
+                if modified is not None:
+                    modified_int = int(modified)
+                    cost = modified_int if modified_int > 0 else 0
         return cost
 
     def _default_card_play_result(
