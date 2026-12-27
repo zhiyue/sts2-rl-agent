@@ -118,12 +118,54 @@ def _iter_hook_listeners(combat: CombatState) -> Iterator[tuple[Creature, object
     power — so a flat "all powers then all relics" split would dispatch the
     two listener classes out of order.
     """
+    try:
+        return iter(combat._get_all_hook_listeners())
+    except AttributeError:
+        pass
+    return _iter_hook_listeners_unindexed(combat)
+
+
+def _iter_hook_listeners_unindexed(combat: CombatState) -> Iterator[tuple[Creature, object, bool]]:
     relics_by_owner = _relic_listeners_by_owner(combat)
     for creature in combat.all_creatures:
         for power in list(creature.powers.values()):
             yield creature, power, False
         for relic in relics_by_owner.get(id(creature), ()):
             yield creature, relic, True
+
+
+def _get_hook_listeners(
+    combat: CombatState,
+    hook_name: str,
+) -> tuple[tuple[Creature, object, bool], ...] | Iterator[tuple[Creature, object, bool]]:
+    """Return active `(owner, listener, is_relic)` entries overriding `hook_name`.
+
+    Falls back to `_iter_hook_listeners_unindexed(combat)` for lightweight mock
+    combat objects that do not maintain a hook listener index.
+    """
+    try:
+        cached = combat._hook_listener_index.get(hook_name)
+    except AttributeError:
+        return _iter_hook_listeners_unindexed(combat)
+    if cached is not None:
+        return cached
+    return combat.get_hook_listeners(hook_name)
+
+
+def _get_hook_listeners_for(
+    combat: CombatState,
+    cache_key: str,
+    power_hooks: tuple[str, ...],
+    relic_hooks: tuple[str, ...],
+) -> tuple[tuple[Creature, object, bool], ...] | Iterator[tuple[Creature, object, bool]]:
+    """Return active listeners overriding any of `power_hooks` (powers) or `relic_hooks` (relics)."""
+    try:
+        cached = combat._hook_listener_index.get(cache_key)
+    except AttributeError:
+        return _iter_hook_listeners_unindexed(combat)
+    if cached is not None:
+        return cached
+    return combat.get_hook_listeners_for(cache_key, power_hooks, relic_hooks)
 
 
 def is_relic_listener(listener: object) -> bool:
@@ -253,14 +295,14 @@ def modify_damage(
         damage += enchant_damage_additive(card_source, props)
 
     # Step 1: Additive modifiers (combined C# listener order per pass)
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners(combat, "modify_damage_additive"):
         if is_relic:
             damage += listener.modify_damage_additive(owner, dealer, target, props, card_source)
         else:
             damage += listener.modify_damage_additive(owner, dealer, target, props)
 
     # Step 2: Multiplicative modifiers
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners(combat, "modify_damage_multiplicative"):
         if is_relic:
             damage *= listener.modify_damage_multiplicative(owner, dealer, target, props, card_source)
         else:
@@ -270,7 +312,7 @@ def modify_damage(
 
     # Step 3: Cap (usually no cap)
     cap = float("inf")
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_damage_cap"):
         c = listener.modify_damage_cap(owner, dealer, target, damage, props)
         if c < cap:
             cap = c
@@ -290,8 +332,8 @@ def modify_power_amount_given(
 ) -> int:
     """Apply giver-owned relic modifiers to a power amount before it is applied."""
     modified = scaled_multiplayer_power_amount(power_id, amount, target, combat)
-    for owner, relic in _iter_relic_listeners(combat):
-        if owner is giver:
+    for owner, relic, is_relic in _get_hook_listeners(combat, "modify_power_amount_given"):
+        if is_relic and owner is giver:
             modified = relic.modify_power_amount_given(
                 owner,
                 power_id,
@@ -314,8 +356,8 @@ def modify_power_amount_received(
 ) -> int:
     modified = amount
     modifier_ids: set[int] = set()
-    for owner, relic in _iter_relic_listeners(combat):
-        if owner is target:
+    for owner, relic, is_relic in _get_hook_listeners(combat, "modify_power_amount_received"):
+        if is_relic and owner is target:
             before = modified
             modified = relic.modify_power_amount_received(
                 owner,
@@ -341,8 +383,8 @@ def fire_after_modifying_power_amount_given(
     source: object | None,
     combat: CombatState,
 ) -> None:
-    for owner, relic in _iter_relic_listeners(combat):
-        if owner is giver:
+    for owner, relic, is_relic in _get_hook_listeners(combat, "after_modifying_power_amount_given"):
+        if is_relic and owner is giver:
             relic.after_modifying_power_amount_given(
                 owner,
                 power_id,
@@ -365,8 +407,8 @@ def fire_after_modifying_power_amount_received(
     combat: CombatState,
 ) -> None:
     modifier_ids = getattr(combat, "_power_amount_received_modifier_ids", set())
-    for owner, relic in _iter_relic_listeners(combat):
-        if owner is target and id(relic) in modifier_ids:
+    for owner, relic, is_relic in _get_hook_listeners(combat, "after_modifying_power_amount_received"):
+        if is_relic and owner is target and id(relic) in modifier_ids:
             relic.after_modifying_power_amount_received(
                 owner,
                 power_id,
@@ -381,14 +423,14 @@ def fire_after_modifying_power_amount_received(
 
 
 def fire_before_attack(attack: object, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_attack"):
         listener.before_attack(owner, attack, combat)
 
 
 def fire_after_attack(attack: object, combat: CombatState) -> None:
     from sts2_env.cards.registry import fire_card_after_attack
 
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_attack"):
         listener.after_attack(owner, attack, combat)
     for state in getattr(combat, "combat_player_states", ()):
         for card in combat.unique_cards_in_piles(state.all_piles):
@@ -433,14 +475,14 @@ def modify_block(
         block *= enchant_block_multiplicative(card_source, props)
 
     # Step 1: Additive
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_block_additive"):
         delta = listener.modify_block_additive(owner, target, props, card_source, card_play)
         block += delta
         if delta != 0:
             modifier_ids.append((owner, listener))
 
     # Step 2: Multiplicative
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_block_multiplicative"):
         multiplier = listener.modify_block_multiplicative(owner, target, props, card_source, card_play, combat)
         block *= multiplier
         if multiplier != 1.0:
@@ -464,9 +506,10 @@ def modify_hp_lost_before_osty(
     combat: CombatState,
 ) -> int:
     result = float(amount)
-    for owner, relic in _iter_relic_listeners(combat):
-        result = relic.modify_hp_lost_before_osty(owner, target, result, dealer, props)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, relic, is_relic in _get_hook_listeners(combat, "modify_hp_lost_before_osty"):
+        if is_relic:
+            result = relic.modify_hp_lost_before_osty(owner, target, result, dealer, props)
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_hp_lost_before_osty_late"):
         result = listener.modify_hp_lost_before_osty_late(owner, target, result, dealer, props)
     return max(0, math.floor(result))
 
@@ -482,13 +525,19 @@ def modify_hp_lost_after_osty(
     # C# Hook.ModifyHpLost AfterOsty phase: one combined pass over all
     # listeners (powers override ModifyHpLost, relics ModifyHpLostAfterOsty),
     # then a second pass for the Late variant (implemented by powers).
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners_for(
+        combat,
+        "__modify_hp_lost_after_osty",
+        ("modify_hp_lost",),
+        ("modify_hp_lost_after_osty",),
+    ):
         if is_relic:
             result = listener.modify_hp_lost_after_osty(owner, target, result, dealer, props)
         else:
             result = listener.modify_hp_lost(owner, target, result, dealer, props)
-    for owner, power in _iter_power_listeners(combat):
-        result = power.modify_hp_lost_late(owner, target, result, dealer, props)
+    for owner, power, is_relic in _get_hook_listeners(combat, "modify_hp_lost_late"):
+        if not is_relic:
+            result = power.modify_hp_lost_late(owner, target, result, dealer, props)
     return max(0, math.floor(result))
 
 
@@ -512,8 +561,9 @@ def modify_unblocked_damage_target(
     combat: CombatState,
 ) -> Creature:
     result = target
-    for owner, power in _iter_power_listeners(combat):
-        result = power.modify_unblocked_damage_target(owner, result, amount, props, dealer)
+    for owner, power, is_relic in _get_hook_listeners(combat, "modify_unblocked_damage_target"):
+        if not is_relic:
+            result = power.modify_unblocked_damage_target(owner, result, amount, props, dealer)
     return result
 
 
@@ -525,8 +575,8 @@ def try_block_power_application(
     combat: CombatState,
 ) -> bool:
     """Check if any listener blocks a debuff (Artifact). Returns True if blocked."""
-    for owner, power in _iter_power_listeners(combat):
-        if owner is target and power.try_block_debuff(owner, power_id):
+    for owner, power, is_relic in _get_hook_listeners(combat, "try_block_debuff"):
+        if not is_relic and owner is target and power.try_block_debuff(owner, power_id):
             if power.amount <= 0:
                 target.powers.pop(power.power_id, None)
             return True
@@ -543,14 +593,14 @@ def modify_hand_draw(
     """Modify number of cards drawn at turn start."""
     draw = base_draw
     modifiers: list[tuple[Creature, object]] = []
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners(combat, "modify_hand_draw"):
         if drawing_owner is not None and owner is not drawing_owner:
             continue
         before = draw
         draw = listener.modify_hand_draw(owner, draw, combat) if is_relic else listener.modify_hand_draw(owner, draw)
         if int(before) != int(draw):
             modifiers.append((owner, listener))
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners(combat, "modify_hand_draw_late"):
         if drawing_owner is not None and owner is not drawing_owner:
             continue
         before = draw
@@ -572,7 +622,7 @@ def modify_max_energy(
     """Modify max energy (e.g. from relics)."""
     energy = base_energy
     target = energy_owner if energy_owner is not None else combat.player
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_max_energy"):
         if owner is not target:
             continue
         energy = listener.modify_max_energy(owner, energy)
@@ -586,7 +636,7 @@ def modify_summon_amount(
     combat: CombatState,
 ) -> int:
     result = amount
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_summon_amount"):
         result = listener.modify_summon_amount(owner, summoner, result, source, combat)
     return max(0, result)
 
@@ -596,12 +646,12 @@ def fire_after_summon(
     amount: int,
     combat: CombatState,
 ) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_summon"):
         listener.after_summon(owner, summoner, amount, combat)
 
 
 def fire_after_osty_revived(osty: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_osty_revived"):
         listener.after_osty_revived(owner, osty, combat)
 
 
@@ -615,7 +665,7 @@ def modify_card_play_count(
     """Modify how many times a card is played (EchoForm = 2x)."""
     count = base_count
     modifier_ids: list[tuple[Creature, object]] = []
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_card_play_count"):
         before = count
         count = listener.modify_card_play_count(owner, count, card)
         if count != before:
@@ -638,7 +688,7 @@ def block_clear_preventer(
     creature: Creature,
     combat: CombatState,
 ) -> tuple[Creature, object] | None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "should_clear_block"):
         if listener.should_clear_block(owner, creature) is False:
             return owner, listener
     return None
@@ -655,10 +705,11 @@ def fire_after_preventing_block_clear(
 
 def should_reset_energy(combat: CombatState) -> bool:
     """Return whether the player should be reset to max energy this turn."""
-    for owner, relic in _iter_relic_listeners(combat):
-        result = relic.should_reset_energy(owner, combat)
-        if result is False:
-            return False
+    for owner, relic, is_relic in _get_hook_listeners(combat, "should_reset_energy"):
+        if is_relic:
+            result = relic.should_reset_energy(owner, combat)
+            if result is False:
+                return False
     return True
 
 
@@ -666,7 +717,7 @@ def should_flush(combat: CombatState, flushing_owner: Creature | None = None) ->
     """Return whether the player's hand should flush at end of turn."""
     if flushing_owner is None:
         flushing_owner = combat.player
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners(combat, "should_flush"):
         if is_relic:
             if owner is not flushing_owner:
                 continue
@@ -679,25 +730,30 @@ def should_flush(combat: CombatState, flushing_owner: Creature | None = None) ->
 
 
 def fire_before_flush(flushing_owner: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_flush"):
         listener.before_flush(owner, flushing_owner, combat)
 
 
 def fire_before_flush_late(flushing_owner: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_flush_late"):
         listener.before_flush_late(owner, flushing_owner, combat)
 
 
 def should_play(card: object, combat: CombatState) -> bool:
     """Return whether the current card play is allowed by all listeners."""
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners_for(
+        combat,
+        "__should_play",
+        ("should_play", "should_card_be_playable"),
+        ("should_play",),
+    ):
         if is_relic:
             result = listener.should_play(owner, card, combat)
             if result is False:
                 return False
         else:
-            result = getattr(listener, "should_play", lambda *_: None)(owner, card, combat)
-            if result is False:
+            should_play_fn = getattr(listener, "should_play", None)
+            if callable(should_play_fn) and should_play_fn(owner, card, combat) is False:
                 return False
             should_card_be_playable = getattr(listener, "should_card_be_playable", None)
             if callable(should_card_be_playable) and should_card_be_playable(owner, card) is False:
@@ -714,7 +770,7 @@ def modify_card_play_result_pile_type_and_position(
     position: CardPilePosition,
 ) -> tuple[PileType, CardPilePosition]:
     modifiers: list[object] = []
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_card_play_result_pile_type_and_position"):
         modify_result = getattr(listener, "modify_card_play_result_pile_type_and_position", None)
         if not callable(modify_result):
             continue
@@ -731,7 +787,7 @@ def modify_card_play_result_pile_type_and_position(
 
 def should_draw(combat: CombatState, drawing_owner: Creature, from_hand_draw: bool) -> bool:
     """Return whether a draw should proceed."""
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners(combat, "should_draw"):
         if owner is not drawing_owner:
             continue
         result = listener.should_draw(owner, from_hand_draw, combat) if is_relic else listener.should_draw(owner, from_hand_draw)
@@ -743,22 +799,23 @@ def should_draw(combat: CombatState, drawing_owner: Creature, from_hand_draw: bo
 
 def should_take_extra_turn(combat: CombatState) -> bool:
     """Return whether the player should immediately take another turn."""
-    for owner, relic in _iter_relic_listeners(combat):
-        result = relic.should_take_extra_turn(owner, combat)
-        if result is True:
-            return True
+    for owner, relic, is_relic in _get_hook_listeners(combat, "should_take_extra_turn"):
+        if is_relic:
+            result = relic.should_take_extra_turn(owner, combat)
+            if result is True:
+                return True
     return False
 
 
 # ─── Event Hooks (fire-and-forget) ─────────────────────────────────────
 
 def fire_before_card_played(card: object, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_card_played"):
         listener.before_card_played(owner, card, combat)
 
 
 def fire_after_card_played(card: object, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_card_played"):
         listener.after_card_played(owner, card, combat)
 
 
@@ -769,7 +826,7 @@ def fire_after_card_generated_for_combat(
 ) -> None:
     from sts2_env.cards.registry import fire_card_after_card_generated_for_combat
 
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_card_generated_for_combat"):
         listener.after_card_generated_for_combat(owner, card, added_by_player, combat)
     for state in getattr(combat, "combat_player_states", ()):
         for listener_card in combat.unique_cards_in_piles(state.all_piles):
@@ -780,7 +837,7 @@ def fire_after_card_exhausted(card: object, combat: CombatState) -> None:
     record_card_exhausted = getattr(combat, "record_card_exhausted", None)
     if callable(record_card_exhausted):
         record_card_exhausted(card)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_card_exhausted"):
         listener.after_card_exhausted(owner, card, combat)
     # C# Hook.AfterCardExhausted also dispatches to all card models (AllCards
     # listener class, after powers/relics) — e.g. DrumOfBattle.
@@ -795,8 +852,9 @@ def fire_after_card_discarded(card: object, combat: CombatState) -> None:
     record_card_discarded = getattr(combat, "record_card_discarded", None)
     if callable(record_card_discarded):
         record_card_discarded(card)
-    for owner, relic in _iter_relic_listeners(combat):
-        relic.after_card_discarded(owner, card, combat)
+    for owner, relic, is_relic in _get_hook_listeners(combat, "after_card_discarded"):
+        if is_relic:
+            relic.after_card_discarded(owner, card, combat)
 
 
 def fire_before_potion_used(
@@ -804,18 +862,20 @@ def fire_before_potion_used(
     target: Creature | None,
     combat: CombatState,
 ) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_potion_used"):
         listener.before_potion_used(owner, potion, target, combat)
 
 
 def fire_after_potion_procured(potion: object, combat: CombatState) -> None:
-    for owner, relic in _iter_relic_listeners(combat):
-        relic.after_potion_procured(owner, potion, combat)
+    for owner, relic, is_relic in _get_hook_listeners(combat, "after_potion_procured"):
+        if is_relic:
+            relic.after_potion_procured(owner, potion, combat)
 
 
 def fire_after_potion_discarded(potion: object, combat: CombatState) -> None:
-    for owner, relic in _iter_relic_listeners(combat):
-        relic.after_potion_discarded(owner, potion, combat)
+    for owner, relic, is_relic in _get_hook_listeners(combat, "after_potion_discarded"):
+        if is_relic:
+            relic.after_potion_discarded(owner, potion, combat)
 
 
 def fire_after_potion_used(
@@ -823,15 +883,17 @@ def fire_after_potion_used(
     target: Creature | None,
     combat: CombatState,
 ) -> None:
-    for owner, relic in _iter_relic_listeners(combat):
-        relic.after_potion_used(owner, potion, target, combat)
+    for owner, relic, is_relic in _get_hook_listeners(combat, "after_potion_used"):
+        if is_relic:
+            relic.after_potion_used(owner, potion, target, combat)
 
 
 def fire_after_card_drawn(card: object, from_hand_draw: bool, combat: CombatState) -> None:
     from sts2_env.cards.registry import fire_card_after_card_drawn
 
-    for owner, power in _iter_power_listeners(combat):
-        power.on_card_drawn(owner, card, from_hand_draw, combat)
+    for owner, power, is_relic in _get_hook_listeners(combat, "on_card_drawn"):
+        if not is_relic:
+            power.on_card_drawn(owner, card, from_hand_draw, combat)
     for state in getattr(combat, "combat_player_states", ()):
         for listener_card in combat.unique_cards_in_piles(state.all_piles):
             fire_card_after_card_drawn(listener_card, card, from_hand_draw, combat)
@@ -845,18 +907,23 @@ def fire_after_modifying_card_play_count(card: object, combat: CombatState) -> N
 
 
 def fire_before_turn_end(side: CombatSide, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_turn_end_very_early"):
         listener.before_turn_end_very_early(owner, side, combat)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_turn_end_early"):
         listener.before_turn_end_early(owner, side, combat)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_turn_end"):
         listener.before_turn_end(owner, side, combat)
 
 
 def fire_after_turn_end(side: CombatSide, combat: CombatState) -> None:
     from sts2_env.powers.base import PowerInstance
 
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners_for(
+        combat,
+        "__after_turn_end",
+        ("after_turn_end", "on_turn_end_enemy_side"),
+        ("after_turn_end",),
+    ):
         if is_relic:
             listener.after_turn_end(owner, side, combat)
             continue
@@ -874,35 +941,35 @@ def fire_after_turn_end(side: CombatSide, combat: CombatState) -> None:
         should_remove = power.amount == 0 if power.allow_negative else power.amount <= 0
         if (used_turn_hook or used_legacy_tick) and should_remove and owner.powers.get(power.power_id) is power:
             combat._remove_power(owner, power.power_id)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_turn_end_late"):
         listener.after_turn_end_late(owner, side, combat)
 
 
 def fire_before_side_turn_start(side: CombatSide, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_side_turn_start"):
         listener.before_side_turn_start(owner, side, combat)
 
 
 def fire_before_hand_draw(drawing_owner: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_hand_draw"):
         if owner is drawing_owner:
             listener.before_hand_draw(owner, combat)
 
 
 def fire_before_hand_draw_late(drawing_owner: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_hand_draw_late"):
         if owner is drawing_owner:
             listener.before_hand_draw_late(owner, combat)
 
 
 def fire_after_player_turn_start(drawing_owner: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_player_turn_start_early"):
         if owner is drawing_owner:
             listener.after_player_turn_start_early(owner, combat)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_player_turn_start"):
         if owner is drawing_owner:
             listener.after_player_turn_start(owner, combat)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_player_turn_start_late"):
         if owner is drawing_owner:
             listener.after_player_turn_start_late(owner, combat)
 
@@ -910,7 +977,12 @@ def fire_after_player_turn_start(drawing_owner: Creature, combat: CombatState) -
 def fire_after_side_turn_start(side: CombatSide, combat: CombatState) -> None:
     from sts2_env.powers.base import PowerInstance
 
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners_for(
+        combat,
+        "__after_side_turn_start",
+        ("after_side_turn_start", "on_turn_start_own_side"),
+        ("after_side_turn_start",),
+    ):
         if is_relic:
             listener.after_side_turn_start(owner, side, combat)
             continue
@@ -931,39 +1003,39 @@ def fire_after_side_turn_start(side: CombatSide, combat: CombatState) -> None:
 
 
 def fire_before_play_phase_start(player: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_play_phase_start"):
         listener.before_play_phase_start(owner, player, combat)
 
 
 def fire_after_block_cleared(creature: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_block_cleared"):
         listener.after_block_cleared(owner, creature, combat)
 
 
 def fire_after_creature_added_to_combat(creature: Creature, combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_creature_added_to_combat"):
         listener.after_creature_added_to_combat(owner, creature, combat)
     for modifier in _iter_modifier_listeners(combat):
         modifier.after_creature_added_to_combat(creature, combat)
 
 
 def fire_before_combat_start(combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_combat_start"):
         listener.before_combat_start(owner, combat)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_combat_start_late"):
         listener.before_combat_start_late(owner, combat)
 
 
 def fire_after_energy_reset(combat: CombatState, reset_owner: Creature | None = None) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners(combat, "after_energy_reset"):
         if reset_owner is not None and owner is not reset_owner:
             continue
         listener.after_energy_reset(owner, combat)
-        if not is_relic_listener(listener):
+        if not is_relic and not is_relic_listener(listener):
             should_remove = listener.amount == 0 if listener.allow_negative else listener.amount <= 0
             if should_remove and owner.powers.get(listener.power_id) is listener:
                 combat._remove_power(owner, listener.power_id)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_energy_reset_late"):
         if reset_owner is not None and owner is not reset_owner:
             continue
         listener.after_energy_reset_late(owner, combat)
@@ -972,8 +1044,9 @@ def fire_after_energy_reset(combat: CombatState, reset_owner: Creature | None = 
 
 
 def fire_after_energy_spent(owner: Creature, card: object, amount: int, combat: CombatState) -> None:
-    for listener_owner, power in _iter_power_listeners(combat):
-        power.after_energy_spent(listener_owner, card, amount, combat)
+    for listener_owner, power, is_relic in _get_hook_listeners(combat, "after_energy_spent"):
+        if not is_relic:
+            power.after_energy_spent(listener_owner, card, amount, combat)
 
 
 def modify_shuffle_order(
@@ -993,20 +1066,20 @@ def modify_shuffle_order(
     shuffles only, PerfectFit.cs:10-16); powers/relics are probed for the
     same-named hook for structural parity.
     """
-    for creature in combat.all_creatures:
-        for power in list(creature.powers.values()):
-            modify_order = getattr(power, "modify_shuffle_order", None)
-            if callable(modify_order):
-                modify_order(creature, cards, is_initial_shuffle)
-    for relic_owner, relic in _iter_relic_listeners(combat):
-        modify_order = getattr(relic, "modify_shuffle_order", None)
+    for listener_owner, listener, _is_relic in _get_hook_listeners(combat, "modify_shuffle_order"):
+        modify_order = getattr(listener, "modify_shuffle_order", None)
         if callable(modify_order):
-            modify_order(relic_owner, cards, is_initial_shuffle)
+            modify_order(listener_owner, cards, is_initial_shuffle)
     enchantment_modify_shuffle_order(cards, is_initial_shuffle=is_initial_shuffle)
 
 
 def fire_after_shuffle(combat: CombatState, shuffler: Creature | None = None) -> None:
-    for owner, listener, is_relic in _iter_hook_listeners(combat):
+    for owner, listener, is_relic in _get_hook_listeners_for(
+        combat,
+        "__after_shuffle",
+        ("on_shuffle",),
+        ("after_shuffle",),
+    ):
         if shuffler is not None and owner is not shuffler:
             continue
         if is_relic:
@@ -1018,22 +1091,23 @@ def fire_after_shuffle(combat: CombatState, shuffler: Creature | None = None) ->
 
 
 def fire_after_hand_emptied(combat: CombatState) -> None:
-    for owner, relic in _iter_relic_listeners(combat):
-        relic.after_hand_emptied(owner, combat)
+    for owner, relic, is_relic in _get_hook_listeners(combat, "after_hand_emptied"):
+        if is_relic:
+            relic.after_hand_emptied(owner, combat)
 
 
 def fire_before_damage_received(
     target: Creature, dealer: Creature | None, damage: int, props: ValueProp, combat: CombatState
 ) -> None:
     """Thorns, FlameBarrier fire here."""
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_damage_received"):
         listener.before_damage_received(owner, target, dealer, damage, props, combat)
 
 
 def fire_after_damage_received(
     target: Creature, dealer: Creature | None, damage: int, props: ValueProp, combat: CombatState
 ) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_damage_received"):
         listener.after_damage_received(owner, target, dealer, damage, props, combat)
 
 
@@ -1042,14 +1116,14 @@ def fire_after_current_hp_changed(
     delta: int,
     combat: CombatState,
 ) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_current_hp_changed"):
         listener.after_current_hp_changed(owner, creature, delta, combat)
 
 
 def fire_after_damage_given(
     dealer: Creature, target: Creature, damage: int, props: ValueProp, combat: CombatState
 ) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_damage_given"):
         listener.after_damage_given(owner, dealer, target, damage, props, combat)
 
 
@@ -1067,7 +1141,7 @@ def fire_before_block_gained(
     listeners are probed with getattr instead of hard requirements on the
     base classes.
     """
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "before_block_gained"):
         before_block_gained = getattr(listener, "before_block_gained", None)
         if callable(before_block_gained):
             before_block_gained(owner, creature, amount, props, card_source)
@@ -1082,14 +1156,14 @@ def fire_after_block_gained(
 ) -> None:
     if amount > 0 and props is not None:
         combat.record_block_gained_event(creature, props, card_play)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_block_gained"):
         listener.after_block_gained(owner, creature, amount, combat)
 
 
 def fire_after_combat_victory(combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_combat_victory_early"):
         listener.after_combat_victory_early(owner, combat)
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_combat_victory"):
         listener.after_combat_victory(owner, combat)
 
 
@@ -1099,16 +1173,16 @@ def fire_after_forge(
     forger: Creature,
     source: object | None,
 ) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_forge"):
         listener.after_forge(owner, amount, forger, source, combat)
 
 
 def fire_after_combat_end(combat: CombatState) -> None:
-    for owner, listener, _is_relic in _iter_hook_listeners(combat):
+    for owner, listener, _is_relic in _get_hook_listeners(combat, "after_combat_end"):
         listener.after_combat_end(owner, combat)
 
 
 def fire_after_taking_extra_turn(combat: CombatState) -> None:
-    for owner, relic in _iter_relic_listeners(combat):
-        if relic.should_take_extra_turn(owner, combat):
+    for owner, relic, is_relic in _get_hook_listeners(combat, "should_take_extra_turn"):
+        if is_relic and relic.should_take_extra_turn(owner, combat):
             relic.after_taking_extra_turn(owner, combat)

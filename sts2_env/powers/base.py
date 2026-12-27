@@ -7,7 +7,7 @@ listeners and calls these methods.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from sts2_env.core.enums import CardPilePosition, PileType, PowerId, PowerType, PowerStackType, CombatSide, ValueProp
 
@@ -30,6 +30,30 @@ class PowerInstance:
     allow_negative: bool = False
     is_temporary: bool = False
     should_scale_in_multiplayer: bool = False
+
+    _NON_HOOK_METHODS: ClassVar[frozenset[str]] = frozenset({"consume_ignore_next_instance"})
+    _OPTIONAL_HOOK_NAMES: ClassVar[frozenset[str]] = frozenset({
+        "should_play",
+        "should_card_be_playable",
+        "on_shuffle",
+        "before_block_gained",
+        "modify_shuffle_order",
+        "on_turn_end_enemy_side",
+        "on_turn_start_own_side",
+    })
+    _BASE_HOOK_METHODS: ClassVar[dict[str, object]] = {}
+    _overridden_hooks: ClassVar[frozenset[str]] = frozenset()
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        overridden: set[str] = set()
+        for name, base_fn in PowerInstance._BASE_HOOK_METHODS.items():
+            if getattr(cls, name, None) is not base_fn:
+                overridden.add(name)
+        for name in PowerInstance._OPTIONAL_HOOK_NAMES:
+            if name not in PowerInstance._BASE_HOOK_METHODS and callable(getattr(cls, name, None)):
+                overridden.add(name)
+        cls._overridden_hooks = frozenset(overridden)
 
     def __init__(self, power_id: PowerId, amount: int):
         self.power_id = power_id
@@ -465,3 +489,10 @@ class PowerInstance:
         # render here.
         name = getattr(self.power_id, "name", self.power_id)
         return f"{name}({self.amount})"
+
+
+PowerInstance._BASE_HOOK_METHODS = {
+    name: fn
+    for name, fn in PowerInstance.__dict__.items()
+    if callable(fn) and not name.startswith("_") and name not in PowerInstance._NON_HOOK_METHODS
+}
