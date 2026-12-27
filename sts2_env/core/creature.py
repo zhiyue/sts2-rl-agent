@@ -35,11 +35,69 @@ def _power_type_for_amount(cls: type, amount: int) -> PowerType:
     return power_type
 
 
+class _TrackedPowersDict(dict):
+    """Dict subclass for Creature.powers that invalidates CombatState hook caches."""
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner: Creature, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._owner = owner
+
+    def _notify(self) -> None:
+        combat = self._owner.combat_state
+        if combat is not None:
+            invalidate = getattr(combat, "_invalidate_hook_listeners", None)
+            if invalidate is not None:
+                invalidate()
+
+    def __setitem__(self, key, value) -> None:
+        super().__setitem__(key, value)
+        self._notify()
+
+    def __delitem__(self, key) -> None:
+        super().__delitem__(key)
+        self._notify()
+
+    def pop(self, *args):
+        before_len = len(self)
+        result = super().pop(*args)
+        if len(self) != before_len:
+            self._notify()
+        return result
+
+    def popitem(self):
+        result = super().popitem()
+        self._notify()
+        return result
+
+    def clear(self) -> None:
+        if self:
+            super().clear()
+            self._notify()
+
+    def update(self, *args, **kwargs) -> None:
+        super().update(*args, **kwargs)
+        self._notify()
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            result = super().setdefault(key, default)
+            self._notify()
+            return result
+        return self[key]
+
+    def __ior__(self, other):
+        result = super().__ior__(other)
+        self._notify()
+        return result
+
+
 class Creature:
     """A combat entity (player or monster) with HP, Block, and Powers."""
 
     __slots__ = (
-        "max_hp", "current_hp", "block", "powers", "side",
+        "max_hp", "current_hp", "block", "_powers", "side",
         "is_player", "monster_id", "combat_id", "stars",
         "is_pet", "pet_owner", "is_osty", "owner", "combat_state", "escaped", "_death_processed",
     )
@@ -56,7 +114,7 @@ class Creature:
         self.max_hp = max_hp
         self.current_hp = current_hp if current_hp is not None else max_hp
         self.block: int = 0
-        self.powers: dict[PowerId, PowerInstance] = {}
+        self._powers: _TrackedPowersDict = _TrackedPowersDict(self)
         self.side = side
         self.is_player = is_player
         self.monster_id = monster_id
@@ -69,6 +127,18 @@ class Creature:
         self.combat_state = None
         self.escaped: bool = False
         self._death_processed: bool = False
+
+    @property
+    def powers(self) -> dict[PowerId, PowerInstance]:
+        return self._powers
+
+    @powers.setter
+    def powers(self, value: dict[PowerId, PowerInstance]) -> None:
+        if isinstance(value, _TrackedPowersDict) and value._owner is self:
+            self._powers = value
+        else:
+            self._powers = _TrackedPowersDict(self, value)
+        self._powers._notify()
 
     @property
     def is_alive(self) -> bool:

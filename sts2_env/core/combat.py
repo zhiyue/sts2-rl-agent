@@ -103,6 +103,80 @@ class CardPlayResult:
     position: CardPilePosition
 
 
+class _TrackedList(list):
+    """List subclass that invokes a callback whenever its contents mutate."""
+
+    __slots__ = ("_on_change",)
+
+    def __init__(self, on_change: Callable[[], None], iterable=()):
+        super().__init__(iterable)
+        self._on_change = on_change
+
+    def __setitem__(self, index, value) -> None:
+        super().__setitem__(index, value)
+        self._on_change()
+
+    def __delitem__(self, index) -> None:
+        super().__delitem__(index)
+        self._on_change()
+
+    def append(self, item) -> None:
+        super().append(item)
+        self._on_change()
+
+    def extend(self, iterable) -> None:
+        super().extend(iterable)
+        self._on_change()
+
+    def insert(self, index, item) -> None:
+        super().insert(index, item)
+        self._on_change()
+
+    def pop(self, index: int = -1):
+        result = super().pop(index)
+        self._on_change()
+        return result
+
+    def remove(self, item) -> None:
+        super().remove(item)
+        self._on_change()
+
+    def clear(self) -> None:
+        if self:
+            super().clear()
+            self._on_change()
+
+    def reverse(self) -> None:
+        if len(self) > 1:
+            super().reverse()
+            self._on_change()
+
+    def sort(self, *args, **kwargs) -> None:
+        if len(self) > 1:
+            super().sort(*args, **kwargs)
+            self._on_change()
+
+    def __iadd__(self, other):
+        result = super().__iadd__(other)
+        self._on_change()
+        return result
+
+    def __imul__(self, value):
+        result = super().__imul__(value)
+        self._on_change()
+        return result
+
+
+def _listener_overrides_hook(listener: object, hook_name: str) -> bool:
+    cls_hooks = getattr(type(listener), "_overridden_hooks", None)
+    if cls_hooks is not None:
+        if hook_name in cls_hooks:
+            return True
+        inst_dict = getattr(listener, "__dict__", None)
+        return bool(inst_dict and hook_name in inst_dict and callable(inst_dict[hook_name]))
+    return callable(getattr(listener, hook_name, None))
+
+
 class CombatState:
     """Full state of a single combat encounter."""
 
@@ -125,6 +199,10 @@ class CombatState:
         self.rng = Rng(rng_seed)
         self.room = room
         self.ascension_level = ascension_level
+        self._hook_listener_index: dict[str, tuple[tuple[Creature, object, bool], ...]] = {}
+        self._all_hook_listeners_cache: tuple[tuple[Creature, object, bool], ...] | None = None
+        self._all_creatures_cache: tuple[Creature, ...] | None = None
+        self._combat_player_states_cache: tuple[CombatPlayerState, ...] | None = None
 
         resolved_character_id = character_id or self._infer_character_id(
             deck,
@@ -153,15 +231,15 @@ class CombatState:
         self._acting_player: Creature | None = None
         self._acting_player_state: CombatPlayerState | None = None
         self._primary_player_state = self._create_combat_player_state(persistent_player, self._root_player)
-        self._ally_player_states: list[CombatPlayerState] = []
+        self._ally_player_states_list: _TrackedList = _TrackedList(self._invalidate_player_states)
         self._combat_player_state_by_creature: dict[Creature, CombatPlayerState] = {
             self._root_player: self._primary_player_state,
         }
 
         # Enemies
-        self.enemies: list[Creature] = []
+        self._enemies: _TrackedList = _TrackedList(self._invalidate_creatures)
         self.enemy_ais: dict[int, MonsterAI] = {}
-        self.allies: list[Creature] = []
+        self._allies: _TrackedList = _TrackedList(self._invalidate_creatures)
         self.osty: Creature | None = None
         self._ally_player_zones: dict[Creature, dict[str, list[CardInstance]]] = {}
 
@@ -250,9 +328,141 @@ class CombatState:
             self._acting_player = previous_player
             self._acting_player_state = previous_state
 
+    def _invalidate_hook_listeners(self) -> None:
+        self._hook_listener_index.clear()
+        self._all_hook_listeners_cache = None
+
+    def _invalidate_creatures(self) -> None:
+        self._all_creatures_cache = None
+        self._hook_listener_index.clear()
+        self._all_hook_listeners_cache = None
+
+    def _invalidate_player_states(self) -> None:
+        self._combat_player_states_cache = None
+        self._hook_listener_index.clear()
+        self._all_hook_listeners_cache = None
+
+    def _get_all_hook_listeners(self) -> tuple[tuple[Creature, object, bool], ...]:
+        cached = self._all_hook_listeners_cache
+        if cached is not None:
+            return cached
+        relics_by_owner: dict[int, list[object]] = {}
+        for state in self.combat_player_states:
+            enabled_relics = [
+                relic for relic in state.relics if getattr(relic, "enabled", True)
+            ]
+            if enabled_relics:
+                relics_by_owner[id(state.creature)] = enabled_relics
+        entries: list[tuple[Creature, object, bool]] = []
+        for creature in self.all_creatures:
+            powers = creature.powers
+            if powers:
+                for power in powers.values():
+                    entries.append((creature, power, False))
+            owner_relics = relics_by_owner.get(id(creature))
+            if owner_relics is not None:
+                for relic in owner_relics:
+                    entries.append((creature, relic, True))
+        result = tuple(entries) if entries else ()
+        self._all_hook_listeners_cache = result
+        return result
+
+    def get_hook_listeners(self, hook_name: str) -> tuple[tuple[Creature, object, bool], ...]:
+        cached = self._hook_listener_index.get(hook_name)
+        if cached is not None:
+            return cached
+        all_listeners = self._get_all_hook_listeners()
+        if not all_listeners:
+            self._hook_listener_index[hook_name] = ()
+            return ()
+        matched: list[tuple[Creature, object, bool]] = []
+        for entry in all_listeners:
+            listener = entry[1]
+            cls_hooks = getattr(type(listener), "_overridden_hooks", None)
+            if cls_hooks is not None:
+                if hook_name in cls_hooks:
+                    matched.append(entry)
+                else:
+                    inst_dict = getattr(listener, "__dict__", None)
+                    if inst_dict and hook_name in inst_dict and callable(inst_dict[hook_name]):
+                        matched.append(entry)
+            elif callable(getattr(listener, hook_name, None)):
+                matched.append(entry)
+        result = tuple(matched) if matched else ()
+        self._hook_listener_index[hook_name] = result
+        return result
+
+    def get_hook_listeners_for(
+        self,
+        cache_key: str,
+        power_hooks: tuple[str, ...],
+        relic_hooks: tuple[str, ...],
+    ) -> tuple[tuple[Creature, object, bool], ...]:
+        cached = self._hook_listener_index.get(cache_key)
+        if cached is not None:
+            return cached
+        all_listeners = self._get_all_hook_listeners()
+        if not all_listeners:
+            self._hook_listener_index[cache_key] = ()
+            return ()
+        matched: list[tuple[Creature, object, bool]] = []
+        for entry in all_listeners:
+            listener = entry[1]
+            hooks = relic_hooks if entry[2] else power_hooks
+            for hook_name in hooks:
+                if _listener_overrides_hook(listener, hook_name):
+                    matched.append(entry)
+                    break
+        result = tuple(matched) if matched else ()
+        self._hook_listener_index[cache_key] = result
+        return result
+
     @property
-    def combat_player_states(self) -> list[CombatPlayerState]:
-        return [self._primary_player_state] + self._ally_player_states
+    def enemies(self) -> list[Creature]:
+        return self._enemies
+
+    @enemies.setter
+    def enemies(self, value: list[Creature]) -> None:
+        if isinstance(value, _TrackedList) and value._on_change == self._invalidate_creatures:
+            self._enemies = value
+        else:
+            self._enemies = _TrackedList(self._invalidate_creatures, value)
+        self._invalidate_creatures()
+
+    @property
+    def allies(self) -> list[Creature]:
+        return self._allies
+
+    @allies.setter
+    def allies(self, value: list[Creature]) -> None:
+        if isinstance(value, _TrackedList) and value._on_change == self._invalidate_creatures:
+            self._allies = value
+        else:
+            self._allies = _TrackedList(self._invalidate_creatures, value)
+        self._invalidate_creatures()
+
+    @property
+    def _ally_player_states(self) -> list[CombatPlayerState]:
+        return self._ally_player_states_list
+
+    @_ally_player_states.setter
+    def _ally_player_states(self, value: list[CombatPlayerState]) -> None:
+        if isinstance(value, _TrackedList) and value._on_change == self._invalidate_player_states:
+            self._ally_player_states_list = value
+        else:
+            self._ally_player_states_list = _TrackedList(self._invalidate_player_states, value)
+        self._invalidate_player_states()
+
+    @property
+    def combat_player_states(self) -> tuple[CombatPlayerState, ...]:
+        cached = self._combat_player_states_cache
+        if cached is None:
+            if self._ally_player_states_list:
+                cached = (self._primary_player_state, *self._ally_player_states_list)
+            else:
+                cached = (self._primary_player_state,)
+            self._combat_player_states_cache = cached
+        return cached
 
     @property
     def player_id(self) -> int:
@@ -414,8 +624,15 @@ class CombatState:
         return self._pending_auto_attack
 
     @property
-    def all_creatures(self) -> list[Creature]:
-        return [self.primary_player] + self.allies + self.enemies
+    def all_creatures(self) -> tuple[Creature, ...]:
+        cached = self._all_creatures_cache
+        if cached is None:
+            if self._allies:
+                cached = (self._root_player, *self._allies, *self._enemies)
+            else:
+                cached = (self._root_player, *self._enemies)
+            self._all_creatures_cache = cached
+        return cached
 
     @property
     def all_piles(self) -> tuple[list[CardInstance], ...]:

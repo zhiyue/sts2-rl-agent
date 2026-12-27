@@ -21,6 +21,100 @@ if TYPE_CHECKING:
     from sts2_env.run.run_state import PlayerState
 
 
+class _TrackedRelicList(list):
+    """List subclass for CombatPlayerState.relics that invalidates hook caches."""
+
+    __slots__ = ("_combat",)
+
+    def __init__(self, iterable=(), *, combat: object | None = None):
+        super().__init__(iterable)
+        self._combat = combat
+        if combat is not None:
+            for relic in self:
+                self._bind(relic)
+
+    def _bind(self, relic: object) -> None:
+        if self._combat is not None:
+            try:
+                setattr(relic, "_combat_state", self._combat)
+            except AttributeError:
+                pass
+
+    def _notify(self) -> None:
+        combat = self._combat
+        if combat is not None:
+            invalidate = getattr(combat, "_invalidate_hook_listeners", None)
+            if invalidate is not None:
+                invalidate()
+
+    def __setitem__(self, index, value) -> None:
+        super().__setitem__(index, value)
+        if isinstance(index, slice):
+            for item in value:
+                self._bind(item)
+        else:
+            self._bind(value)
+        self._notify()
+
+    def __delitem__(self, index) -> None:
+        super().__delitem__(index)
+        self._notify()
+
+    def append(self, item) -> None:
+        super().append(item)
+        self._bind(item)
+        self._notify()
+
+    def extend(self, iterable) -> None:
+        items = list(iterable)
+        super().extend(items)
+        for item in items:
+            self._bind(item)
+        self._notify()
+
+    def insert(self, index, item) -> None:
+        super().insert(index, item)
+        self._bind(item)
+        self._notify()
+
+    def pop(self, index: int = -1):
+        result = super().pop(index)
+        self._notify()
+        return result
+
+    def remove(self, item) -> None:
+        super().remove(item)
+        self._notify()
+
+    def clear(self) -> None:
+        if self:
+            super().clear()
+            self._notify()
+
+    def reverse(self) -> None:
+        if len(self) > 1:
+            super().reverse()
+            self._notify()
+
+    def sort(self, *args, **kwargs) -> None:
+        if len(self) > 1:
+            super().sort(*args, **kwargs)
+            self._notify()
+
+    def __iadd__(self, other):
+        items = list(other)
+        result = super().__iadd__(items)
+        for item in items:
+            self._bind(item)
+        self._notify()
+        return result
+
+    def __imul__(self, value):
+        result = super().__imul__(value)
+        self._notify()
+        return result
+
+
 @dataclass
 class CombatPlayerState:
     """Combat-local state for a player creature."""
@@ -40,6 +134,27 @@ class CombatPlayerState:
     stars: int = 0
     base_max_energy: int = BASE_ENERGY
     orb_queue: object | None = None
+
+    def _resolve_combat_state(self) -> object | None:
+        player_state = self.__dict__.get("player_state")
+        combat = getattr(player_state, "combat_state", None) if player_state is not None else None
+        if combat is not None:
+            return combat
+        creature = self.__dict__.get("creature")
+        return getattr(creature, "combat_state", None) if creature is not None else None
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "relics":
+            combat = self._resolve_combat_state()
+            if not isinstance(value, _TrackedRelicList) or value._combat is not combat:
+                value = _TrackedRelicList(value, combat=combat)
+            super().__setattr__(name, value)
+            if combat is not None:
+                invalidate = getattr(combat, "_invalidate_hook_listeners", None)
+                if invalidate is not None:
+                    invalidate()
+            return
+        super().__setattr__(name, value)
 
     def __post_init__(self) -> None:
         if not self.relics:

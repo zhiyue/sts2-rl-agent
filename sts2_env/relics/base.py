@@ -8,7 +8,7 @@ Follows the same pattern as PowerInstance but for relics.
 from __future__ import annotations
 
 from enum import Enum, auto
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from sts2_env.core.enums import CardPilePosition, PileType, RelicRarity, ValueProp, CombatSide, CardType, PowerId
 
@@ -378,9 +378,52 @@ class RelicInstance:
         RelicRarity.ANCIENT,
     })
 
+    _NON_HOOK_METHODS: ClassVar[frozenset[str]] = frozenset({
+        "is_allowed",
+        "is_before_act3_treasure_chest",
+    })
+    _OPTIONAL_HOOK_NAMES: ClassVar[frozenset[str]] = frozenset({
+        "before_block_gained",
+        "modify_shuffle_order",
+        "on_shuffle",
+        "should_card_be_playable",
+        "on_turn_end_enemy_side",
+        "on_turn_start_own_side",
+    })
+    _BASE_HOOK_METHODS: ClassVar[dict[str, object]] = {}
+    _overridden_hooks: ClassVar[frozenset[str]] = frozenset()
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        overridden: set[str] = set()
+        for name, base_fn in RelicInstance._BASE_HOOK_METHODS.items():
+            if getattr(cls, name, None) is not base_fn:
+                overridden.add(name)
+        for name in RelicInstance._OPTIONAL_HOOK_NAMES:
+            if name not in RelicInstance._BASE_HOOK_METHODS and callable(getattr(cls, name, None)):
+                overridden.add(name)
+        cls._overridden_hooks = frozenset(overridden)
+
     def __init__(self, relic_id: RelicId):
         self.relic_id = relic_id
-        self.enabled: bool = True
+        self._enabled: bool = True
+        self._combat_state: object | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return getattr(self, "_enabled", True)
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        new_val = bool(value)
+        prev_val = getattr(self, "_enabled", None)
+        self._enabled = new_val
+        if prev_val is not None and prev_val != new_val:
+            combat = getattr(self, "_combat_state", None)
+            if combat is not None:
+                invalidate = getattr(combat, "_invalidate_hook_listeners", None)
+                if invalidate is not None:
+                    invalidate()
 
     def is_allowed(self, run_state: RunState) -> bool:
         return True
@@ -1096,3 +1139,10 @@ class RelicInstance:
 
     def __repr__(self) -> str:
         return f"{self.relic_id.name}"
+
+
+RelicInstance._BASE_HOOK_METHODS = {
+    name: fn
+    for name, fn in RelicInstance.__dict__.items()
+    if callable(fn) and not name.startswith("_") and name not in RelicInstance._NON_HOOK_METHODS
+}
