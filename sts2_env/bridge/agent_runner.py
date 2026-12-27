@@ -26,6 +26,12 @@ import time
 from typing import Any
 
 from sts2_env.bridge.client import STS2GameClient
+from sts2_env.bridge.model_io import (
+    is_safe_checkpoint_path,
+    load_safe_checkpoint,
+    resolve_checkpoint_path,
+    verify_checkpoint_sha256,
+)
 from sts2_env.bridge.protocol import (
     ActionType,
     BridgeStateType,
@@ -86,15 +92,40 @@ TREASURE_COLLECT_ACTION = "collect"
 BOSS_RELIC_PICK_ACTION = "pick_relic"
 
 
-def load_model(model_path: str) -> Any:
-    """Load a trained MaskablePPO model.
+def load_model(
+    model_path: str,
+    model_sha256: str | None = None,
+    allow_untrusted_pickle: bool = False,
+) -> Any:
+    """Load a trained MaskablePPO model with integrity verification.
+
+    Supports both safe weight-only checkpoints (``safetensors`` + JSON config)
+    and Stable-Baselines3 ``.zip`` checkpoints. For ``.zip`` checkpoints,
+    SHA-256 integrity verification is enforced before importing ``sb3_contrib``
+    or invoking ``MaskablePPO.load`` unless ``allow_untrusted_pickle=True``.
 
     Args:
-        model_path: Path to the saved model (.zip file).
+        model_path: Path to a safe checkpoint directory / ``.safetensors`` file
+            or a saved Stable-Baselines3 ``.zip`` checkpoint.
+        model_sha256: Optional expected SHA-256 hex digest.
+        allow_untrusted_pickle: Explicit opt-in to load unverified ``.zip``
+            pickle checkpoints without SHA-256 verification.
 
     Returns:
-        Loaded MaskablePPO model instance.
+        Loaded MaskablePPO model or ``SafeMaskablePPOPolicy`` instance.
     """
+    resolved_path = resolve_checkpoint_path(model_path)
+
+    if is_safe_checkpoint_path(resolved_path):
+        logger.info("Loading safe weight-only model from %s", resolved_path)
+        return load_safe_checkpoint(resolved_path, expected_sha256=model_sha256)
+
+    verify_checkpoint_sha256(
+        resolved_path,
+        expected_sha256=model_sha256,
+        allow_untrusted_pickle=allow_untrusted_pickle,
+    )
+
     try:
         from sb3_contrib import MaskablePPO
     except ImportError:
@@ -103,20 +134,22 @@ def load_model(model_path: str) -> Any:
         )
         raise
 
-    logger.info("Loading model from %s", model_path)
-    model = MaskablePPO.load(model_path)
+    logger.info("Loading model from %s", resolved_path)
+    model = MaskablePPO.load(str(resolved_path))
     logger.info("Model loaded successfully.")
     return model
 
 
 def run_agent(
-    model_path: str,
+    model_path: str | None,
     host: str = "127.0.0.1",
     port: int = 9002,
     deterministic: bool = True,
     verbose: bool = False,
     record_replay_path: str | None = None,
     replay_factory: str | None = None,
+    model_sha256: str | None = None,
+    allow_untrusted_pickle: bool = False,
 ) -> None:
     """Main agent loop.
 
@@ -124,13 +157,26 @@ def run_agent(
     until disconnected or interrupted.
 
     Args:
-        model_path: Path to saved MaskablePPO model.
+        model_path: Path to saved MaskablePPO model or safe checkpoint.
         host: Bridge server host.
         port: Bridge server port.
         deterministic: Whether to use deterministic action selection.
         verbose: Whether to log every action taken.
+        record_replay_path: Optional path to save a bridge replay trace JSON.
+        replay_factory: Optional module:function factory for replay metadata.
+        model_sha256: Optional expected SHA-256 hex digest for model verification.
+        allow_untrusted_pickle: Explicit opt-in to bypass SHA-256 checks for
+            pickle-backed ``.zip`` checkpoints.
     """
-    model = load_model(model_path) if model_path else None
+    model = (
+        load_model(
+            model_path,
+            model_sha256=model_sha256,
+            allow_untrusted_pickle=allow_untrusted_pickle,
+        )
+        if model_path
+        else None
+    )
     adapter = StateAdapter()
 
     logger.info("Connecting to STS2 at %s:%d...", host, port)
@@ -679,7 +725,27 @@ def main() -> None:
     parser.add_argument(
         "--model-path",
         default=None,
-        help="Path to the trained MaskablePPO model (.zip file). If omitted, uses random valid actions.",
+        help=(
+            "Path to the trained MaskablePPO model (.zip file or safe "
+            "safetensors checkpoint directory). If omitted, uses random valid actions."
+        ),
+    )
+    parser.add_argument(
+        "--model-sha256",
+        default=None,
+        help=(
+            "Expected SHA-256 hex digest of the model checkpoint. Required for "
+            ".zip checkpoints unless a companion .sha256 file exists."
+        ),
+    )
+    parser.add_argument(
+        "--allow-untrusted-pickle",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow loading unverified .zip pickle checkpoints without SHA-256 "
+            "verification. Unsafe for untrusted model files."
+        ),
     )
     parser.add_argument(
         "--host",
@@ -745,6 +811,8 @@ def main() -> None:
         verbose=args.verbose,
         record_replay_path=args.record_replay,
         replay_factory=args.replay_factory,
+        model_sha256=args.model_sha256,
+        allow_untrusted_pickle=args.allow_untrusted_pickle,
     )
 
 
