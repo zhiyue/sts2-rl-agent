@@ -51,6 +51,7 @@ class STS2CombatEnv(gymnasium.Env):
         player_max_hp: int = IRONCLAD_STARTING_HP,
         max_turns: int = 200,
         render_mode: str | None = None,
+        include_action_mask_in_info: bool = True,
     ):
         super().__init__()
         self.observation_space = spaces.Box(
@@ -62,6 +63,7 @@ class STS2CombatEnv(gymnasium.Env):
         self.player_max_hp = player_max_hp
         self.max_turns = max_turns
         self.render_mode = render_mode
+        self.include_action_mask_in_info = include_action_mask_in_info
 
         self.combat: CombatState | None = None
         #: Set when the episode ends (terminated or truncated). While set,
@@ -97,7 +99,7 @@ class STS2CombatEnv(gymnasium.Env):
         self.combat.start_combat()
 
         obs = encode_observation(self.combat)
-        info = {"action_mask": get_action_mask(self.combat)}
+        info = {"action_mask": get_action_mask(self.combat)} if self.include_action_mask_in_info else {}
         return obs, info
 
     def step(self, action: int):
@@ -142,7 +144,7 @@ class STS2CombatEnv(gymnasium.Env):
             # final observation is returned as-is) and any later step() call
             # is rejected by the _episode_ended guard.
             self._episode_ended = True
-        info = {"action_mask": get_action_mask(self.combat)}
+        info = {"action_mask": get_action_mask(self.combat)} if self.include_action_mask_in_info else {}
 
         return obs, reward, terminated, truncated, info
 

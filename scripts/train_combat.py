@@ -62,7 +62,7 @@ def train(args):
 
     def make_masked_env(seed: int):
         def _init():
-            env = STS2CombatEnv()
+            env = STS2CombatEnv(include_action_mask_in_info=False)
             env = ActionMasker(env, mask_fn)
             return env
         return _init
@@ -148,7 +148,7 @@ def evaluate(model, n_episodes: int = 100):
     def mask_fn(env):
         return env.action_masks()
 
-    env = ActionMasker(STS2CombatEnv(), mask_fn)
+    env = ActionMasker(STS2CombatEnv(include_action_mask_in_info=False), mask_fn)
     wins = 0
     total_rewards = []
 

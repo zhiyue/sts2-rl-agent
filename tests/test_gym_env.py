@@ -576,3 +576,98 @@ class TestEpisodeEndContract:
         obs, reward, terminated, truncated, info = env.step(0)
         assert isinstance(truncated, bool)  # stepped again without raising
         assert env.combat.turn_count == 2
+
+
+class TestIncludeActionMaskInInfo:
+    """Test include_action_mask_in_info opt-out flag on STS2CombatEnv."""
+
+    def test_false_omits_action_mask_from_reset_and_step_info(self):
+        env = STS2CombatEnv(include_action_mask_in_info=False)
+        assert env.include_action_mask_in_info is False
+        obs, info = env.reset(seed=42)
+        assert info == {}
+        assert "action_mask" not in info
+
+        mask = env.action_masks()
+        valid = np.where(mask == 1)[0]
+        obs, reward, terminated, truncated, info = env.step(int(valid[0]))
+        assert info == {}
+        assert "action_mask" not in info
+
+    def test_false_action_masks_identical_to_default_mode(self):
+        env_default = STS2CombatEnv(include_action_mask_in_info=True)
+        env_no_info = STS2CombatEnv(include_action_mask_in_info=False)
+
+        for seed in (0, 7, 42):
+            obs_d, info_d = env_default.reset(seed=seed)
+            obs_n, info_n = env_no_info.reset(seed=seed)
+            np.testing.assert_array_equal(obs_d, obs_n)
+            assert "action_mask" in info_d
+            assert info_n == {}
+
+            rng = np.random.RandomState(seed)
+            done = False
+            steps = 0
+            while not done and steps < 50:
+                mask_d = env_default.action_masks()
+                mask_n = env_no_info.action_masks()
+                np.testing.assert_array_equal(mask_d, mask_n)
+                np.testing.assert_array_equal(mask_d, info_d["action_mask"])
+
+                action = int(rng.choice(np.where(mask_n == 1)[0]))
+                obs_d, r_d, term_d, trunc_d, info_d = env_default.step(action)
+                obs_n, r_n, term_n, trunc_n, info_n = env_no_info.step(action)
+                np.testing.assert_array_equal(obs_d, obs_n)
+                assert r_d == r_n
+                assert term_d == term_n
+                assert trunc_d == trunc_n
+                assert info_n == {}
+                done = term_n or trunc_n
+                steps += 1
+
+    def test_false_action_masks_reflects_direct_state_mutation(self):
+        env = STS2CombatEnv(include_action_mask_in_info=False)
+        env.reset(seed=42)
+        env.combat.energy = 0
+        mask = env.action_masks()
+        assert mask[0] == 1
+        assert np.sum(mask[1:]) == 0
+
+    def test_get_action_mask_called_once_per_step_when_disabled(self, monkeypatch):
+        """ActionMasker-style loop calls get_action_mask() once per step when disabled vs twice by default."""
+        import sts2_env.gym_env.combat_env as combat_env_mod
+
+        real_get_action_mask = combat_env_mod.get_action_mask
+
+        def run_masked_loop(include_in_info: bool) -> tuple[int, int]:
+            call_count = 0
+
+            def counting_get_action_mask(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                return real_get_action_mask(*args, **kwargs)
+
+            monkeypatch.setattr(combat_env_mod, "get_action_mask", counting_get_action_mask)
+            env = STS2CombatEnv(include_action_mask_in_info=include_in_info)
+            rng = np.random.RandomState(123)
+            env.reset(seed=42)
+            steps = 0
+            done = False
+            while not done and steps < 30:
+                mask = env.action_masks()
+                action = int(rng.choice(np.where(mask == 1)[0]))
+                _, _, terminated, truncated, _ = env.step(action)
+                done = terminated or truncated
+                steps += 1
+            return steps, call_count
+
+        steps_default, calls_default = run_masked_loop(include_in_info=True)
+        steps_disabled, calls_disabled = run_masked_loop(include_in_info=False)
+
+        assert steps_default == steps_disabled
+        assert steps_disabled > 0
+        # Default: 1 call on reset + 2 calls per step (action_masks + step info)
+        assert calls_default == 2 * steps_default + 1
+        # Disabled: 0 calls on reset + 1 call per step (action_masks only)
+        assert calls_disabled == steps_disabled
+
