@@ -417,3 +417,20 @@ def test_web_play_run_html_uses_in_place_reconciliation_and_a11y_regions() -> No
     assert "reconcileChildren" in html
     assert "handleDelegatedActionClick" in html
 
+
+def test_web_play_run_html_declares_landmark_labels_heading_order_and_combat_aria_labels() -> None:
+    from sts2_env.web.play_run import STATIC_DIR
+
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+
+    assert '<aside class="side" aria-label="Run status">' in html
+    assert '<aside class="actions" aria-label="Actions and inventory">' in html
+    assert "<h2>Relics</h2>" in html
+    assert "<h3>Relics</h3>" not in html
+    assert "h3, .side > h2" in html
+    assert "function combatActionAriaLabel(" in html
+    assert 'combatActionAriaLabel("Play", card.name, action.target)' in html
+    assert 'combatActionAriaLabel("Use", potion.name, action.target)' in html
+    assert 'setAttributeValue(btn, "aria-label"' in html
+
+

@@ -82,7 +82,7 @@
     }
     h1 { font-size: 22px; }
     h2 { font-size: 18px; margin-bottom: 12px; }
-    h3 { font-size: 14px; color: var(--muted); margin: 18px 0 8px; }
+    h3, .side > h2 { font-size: 14px; color: var(--muted); margin: 18px 0 8px; }
     .meta {
       display: grid;
       gap: 8px;
@@ -258,7 +258,7 @@
 </head>
 <body>
   <div class="app">
-    <aside class="side">
+    <aside class="side" aria-label="Run status">
       <h1>STS2 Full Run</h1>
       <div class="meta" id="summary"></div>
       <div class="new-run">
@@ -274,7 +274,7 @@
       </div>
       <div class="notice" id="last" role="status" aria-live="polite" aria-atomic="true">Loading...</div>
       <div class="alert" id="error" role="alert" aria-atomic="true"></div>
-      <h3>Relics</h3>
+      <h2>Relics</h2>
       <div id="relics"></div>
     </aside>
     <main class="main">
@@ -286,7 +286,7 @@
         <div id="screen"></div>
       </section>
     </main>
-    <aside class="actions">
+    <aside class="actions" aria-label="Actions and inventory">
       <h2>Actions</h2>
       <div class="action-list" id="actions"></div>
       <h3>Deck</h3>
@@ -323,6 +323,29 @@
       if (node.dataset[key] !== str) {
         node.dataset[key] = str;
       }
+    }
+
+    function setAttributeValue(node, name, value) {
+      if (value === null || value === undefined) {
+        if (node.hasAttribute(name)) {
+          node.removeAttribute(name);
+        }
+        return;
+      }
+      const str = String(value);
+      if (node.getAttribute(name) !== str) {
+        node.setAttribute(name, str);
+      }
+    }
+
+    function combatActionAriaLabel(verb, itemName, target) {
+      const cleanVerb = String(verb ?? "").trim();
+      const cleanName = String(itemName ?? "").trim();
+      const cleanTarget = String(target ?? "").trim();
+      if (!cleanTarget || cleanTarget === cleanVerb) {
+        return `${cleanVerb} ${cleanName}`.trim();
+      }
+      return `${cleanVerb} ${cleanName} on ${cleanTarget}`.trim();
     }
 
     function reconcileChildren(container, specs) {
@@ -785,6 +808,7 @@
                                 tag: "button",
                                 update(btn) {
                                   setDatasetValue(btn, "action", action.action_index);
+                                  setAttributeValue(btn, "aria-label", combatActionAriaLabel("Play", card.name, action.target));
                                   setText(btn, action.target);
                                 },
                               })));
@@ -841,6 +865,7 @@
                               tag: "button",
                               update(btn) {
                                 setDatasetValue(btn, "action", action.action_index);
+                                setAttributeValue(btn, "aria-label", combatActionAriaLabel("Use", potion.name, action.target));
                                 setText(btn, action.target);
                               },
                             })));
