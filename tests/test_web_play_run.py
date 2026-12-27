@@ -1,12 +1,14 @@
 """Tests for the local full-run web UI state surface."""
 
+from html.parser import HTMLParser
+
 import sts2_env.events  # noqa: F401
 
 from sts2_env.core.enums import RoomType
 from sts2_env.potions.base import create_potion
 from sts2_env.run.events import get_event
 from sts2_env.run.run_manager import RunManager
-from sts2_env.web.play_run import RunSession, serialize_run
+from sts2_env.web.play_run import STATIC_DIR, RunSession, serialize_run
 
 
 FULL_RUN_FLOW_SEED = 123
@@ -387,9 +389,48 @@ def test_web_session_can_continue_to_second_map_node_after_rewards() -> None:
     assert state["floor"] == 2
 
 
-def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
-    from sts2_env.web.play_run import STATIC_DIR
+def test_web_play_run_html_has_explicit_labels_for_run_setup_controls() -> None:
+    class _RunSetupLabelParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._current_label_for: str | None = None
+            self._current_label_chunks: list[str] = []
+            self.labels_by_for: dict[str, str] = {}
+            self.control_tags_by_id: dict[str, str] = {}
 
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            if tag == "label":
+                self._current_label_for = attr_map.get("for")
+                self._current_label_chunks = []
+            elif tag in {"select", "input"}:
+                control_id = attr_map.get("id")
+                if control_id:
+                    self.control_tags_by_id[control_id] = tag
+
+        def handle_data(self, data: str) -> None:
+            if self._current_label_for is not None:
+                self._current_label_chunks.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "label" and self._current_label_for is not None:
+                self.labels_by_for[self._current_label_for] = "".join(
+                    self._current_label_chunks
+                ).strip()
+                self._current_label_for = None
+                self._current_label_chunks = []
+
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+    parser = _RunSetupLabelParser()
+    parser.feed(html)
+
+    assert parser.control_tags_by_id.get("character") == "select"
+    assert parser.control_tags_by_id.get("seed") == "input"
+    assert parser.labels_by_for.get("character")
+    assert parser.labels_by_for.get("seed")
+
+
+def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
     html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
 
     assert 'id="last" role="status" aria-live="polite" aria-atomic="true"' in html
