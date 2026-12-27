@@ -576,3 +576,263 @@ class TestEpisodeEndContract:
         obs, reward, terminated, truncated, info = env.step(0)
         assert isinstance(truncated, bool)  # stepped again without raising
         assert env.combat.turn_count == 2
+
+
+class TestObservationOptimizationParity:
+    """Equivalence and regression tests for hoisted observation encoding,
+    in-place ``out=`` buffers, and ``max_energy`` fast-pathing.
+    """
+
+    @staticmethod
+    def _reference_encode_observation(combat: CombatState) -> np.ndarray:
+        """Unoptimized reference encoder matching the pre-optimization layout."""
+        from sts2_env.core.constants import MAX_HAND_SIZE
+        from sts2_env.core.enums import PowerId
+        from sts2_env.gym_env.observation import (
+            CARD_FEATURES,
+            NUM_CARD_IDS,
+            PILE_FEATURES,
+            PLAYER_POWERS,
+            _CARD_ID_TO_IDX,
+            _ENEMY_POWERS_OFFSET,
+        )
+
+        obs = np.zeros(OBS_SIZE, dtype=np.float32)
+        idx = 0
+
+        obs[idx] = combat.player.current_hp / combat.player.max_hp if combat.player.max_hp > 0 else 0.0
+        obs[idx + 1] = combat.player.block / 50.0
+        obs[idx + 2] = combat.energy / 10.0
+        obs[idx + 3] = combat.max_energy / 10.0
+        obs[idx + 4] = combat.stars / 5.0
+        idx += 5
+
+        for pid in PLAYER_POWERS:
+            obs[idx] = combat.player.get_power_amount(pid) / 20.0
+            idx += 1
+
+        for i in range(MAX_HAND_SIZE):
+            if i < len(combat.hand):
+                card = combat.hand[i]
+                obs[idx] = (_CARD_ID_TO_IDX.get(card.card_id, 0) + 1) / (NUM_CARD_IDS + 1)
+                obs[idx + 1] = max(0, card.cost) / 5.0
+                obs[idx + 2] = (card.base_damage or 0) / 50.0
+                obs[idx + 3] = (card.base_block or 0) / 50.0
+                obs[idx + 4] = 1.0 if card.is_attack else 0.0
+            idx += CARD_FEATURES
+
+        obs[idx] = len(combat.draw_pile) / 20.0
+        obs[idx + 1] = len(combat.discard_pile) / 20.0
+        obs[idx + 2] = len(combat.exhaust_pile) / 20.0
+        idx += PILE_FEATURES
+
+        for i in range(MAX_ENEMIES):
+            if i < len(combat.enemies):
+                enemy = combat.enemies[i]
+                obs[idx] = 1.0 if enemy.is_alive else 0.0
+                obs[idx + 1] = enemy.current_hp / enemy.max_hp if enemy.max_hp > 0 else 0.0
+                obs[idx + 2] = enemy.block / 50.0
+
+                ai = combat.enemy_ais.get(enemy.combat_id)
+                if ai is not None and enemy.is_alive:
+                    move = ai.current_move
+                    for k, intent in enumerate(move.intents[:MAX_INTENTS_PER_MOVE]):
+                        base = idx + _ENEMY_INTENT_SLOT_OFFSETS[k]
+                        for j, it in enumerate(INTENT_TYPES):
+                            if intent.intent_type == it:
+                                obs[base + j] = 1.0
+                        obs[base + NUM_INTENT_TYPES] = intent.damage / 30.0
+                        obs[base + NUM_INTENT_TYPES + 1] = intent.hits / 5.0
+
+                obs[idx + _ENEMY_POWERS_OFFSET] = enemy.get_power_amount(PowerId.VULNERABLE) / 10.0
+                obs[idx + _ENEMY_POWERS_OFFSET + 1] = enemy.get_power_amount(PowerId.WEAK) / 10.0
+                obs[idx + _ENEMY_POWERS_OFFSET + 2] = enemy.get_power_amount(PowerId.STRENGTH) / 10.0
+            idx += ENEMY_FEATURES
+
+        return obs
+
+    def test_out_buffer_parity_and_dirty_reuse(self):
+        """encode_observation(..., out=buf) matches default allocation bit-for-bit
+        even when reusing a dirty non-zero buffer or writing into a larger array."""
+        env = STS2CombatEnv()
+        env.reset(seed=42)
+        combat = env.combat
+        assert combat is not None
+
+        default_obs = encode_observation(combat)
+        ref_obs = self._reference_encode_observation(combat)
+        assert np.array_equal(default_obs, ref_obs)
+
+        # Dirty exact-size buffer
+        dirty = np.full(OBS_SIZE, 99.5, dtype=np.float32)
+        returned = encode_observation(combat, out=dirty)
+        assert returned is dirty
+        assert np.array_equal(dirty, default_obs)
+
+        # Larger buffer: prefix updated, sentinel suffix preserved
+        larger = np.full(OBS_SIZE + 16, -7.25, dtype=np.float32)
+        returned_large = encode_observation(combat, out=larger)
+        assert returned_large is larger
+        assert np.array_equal(larger[:OBS_SIZE], default_obs)
+        assert np.all(larger[OBS_SIZE:] == np.float32(-7.25))
+
+    def test_edge_cases_match_reference_exact_float32(self):
+        """Unknown card_id, zero max_hp, dead enemy, missing AI, >3 intents,
+        and active powers all match reference float32 output bit-for-bit."""
+        from sts2_env.core.enums import PowerId
+
+        deck = create_ironclad_starter_deck()
+        combat = CombatState(player_hp=0, player_max_hp=0, deck=deck, rng_seed=7)
+
+        # Enemy 0: alive with >3 intents and powers
+        move = MoveState(
+            "MULTI",
+            lambda c: None,
+            [attack_intent(11), defend_intent(), buff_intent(), debuff_intent()],
+        )
+        e0 = Creature(max_hp=50, current_hp=25, side=CombatSide.ENEMY, monster_id="E0")
+        combat.add_enemy(e0, MonsterAI({move.state_id: move}, move.state_id))
+
+        # Enemy 1: dead with max_hp == 0 and powers
+        e1 = Creature(max_hp=0, current_hp=0, side=CombatSide.ENEMY, monster_id="E1")
+        combat.add_enemy(e1, MonsterAI({move.state_id: move}, move.state_id))
+
+        # Enemy 2: alive with no AI entry
+        e2 = Creature(max_hp=30, current_hp=30, side=CombatSide.ENEMY, monster_id="E2")
+        combat.add_enemy(e2, MonsterAI({move.state_id: move}, move.state_id))
+        combat.start_combat()
+        combat.enemy_ais.pop(e2.combat_id, None)
+
+        # Apply player and enemy powers
+        combat.player.apply_power(PowerId.STRENGTH, 3)
+        combat.player.apply_power(PowerId.ARTIFACT, 1)
+        e0.apply_power(PowerId.VULNERABLE, 2)
+        e0.apply_power(PowerId.WEAK, 1)
+        e1.apply_power(PowerId.STRENGTH, 4)
+
+        # Force an unknown card_id and negative cost in hand
+        if combat.hand:
+            combat.hand[0].card_id = "UNKNOWN_CUSTOM_CARD"
+            combat.hand[0].cost = -1
+
+        expected = self._reference_encode_observation(combat)
+        actual = encode_observation(combat)
+        assert np.array_equal(actual, expected)
+
+        dirty = np.full(OBS_SIZE, 123.0, dtype=np.float32)
+        encode_observation(combat, out=dirty)
+        assert np.array_equal(dirty, expected)
+
+    def test_max_energy_with_active_powers_relics_and_multiplayer_view(self, monkeypatch):
+        """Fast-path and scoped modify_max_energy handle active/disabled relics,
+        mid-turn power changes, base-method skipping, and acting_player_view."""
+        from sts2_env.core.enums import PowerId
+        from sts2_env.powers.base import PowerInstance
+        from sts2_env.relics.base import RelicId, RelicInstance
+
+        class _PlusOneEnergyPower(PowerInstance):
+            def __init__(self):
+                super().__init__(PowerId.BURROWED, 1)
+
+            def modify_max_energy(self, owner, energy):
+                return energy + 1
+
+        class _PlusTwoEnergyRelic(RelicInstance):
+            def __init__(self):
+                super().__init__(RelicId.BURNING_BLOOD)
+
+            def modify_max_energy(self, owner, energy):
+                return energy + 2
+
+        class _NoOpRelic(RelicInstance):
+            def __init__(self):
+                super().__init__(RelicId.ANCHOR)
+
+        deck = create_ironclad_starter_deck()
+        combat = CombatState(player_hp=80, player_max_hp=80, deck=deck, rng_seed=42)
+        ally = combat.add_ally_player(Creature(max_hp=60, side=CombatSide.PLAYER, is_player=True))
+
+        # Track calls to base no-op methods: they must never be invoked
+        base_power_calls = 0
+        base_relic_calls = 0
+        orig_power_fn = PowerInstance.modify_max_energy
+        orig_relic_fn = RelicInstance.modify_max_energy
+
+        def _counting_power(self, owner, energy):
+            nonlocal base_power_calls
+            base_power_calls += 1
+            return orig_power_fn(self, owner, energy)
+
+        def _counting_relic(self, owner, energy):
+            nonlocal base_relic_calls
+            base_relic_calls += 1
+            return orig_relic_fn(self, owner, energy)
+
+        # Fast-path: no powers, no relics
+        assert combat.max_energy == 3
+        obs_base = encode_observation(combat)
+        assert obs_base[3] == np.float32(3 / 10.0)
+
+        # Add non-overriding power & relic — should skip base methods
+        combat.player.apply_power(PowerId.STRENGTH, 2)
+        noop_relic = _NoOpRelic()
+        combat.current_player_state.relics.append(noop_relic)
+        monkeypatch.setattr(PowerInstance, "modify_max_energy", _counting_power)
+        monkeypatch.setattr(RelicInstance, "modify_max_energy", _counting_relic)
+        assert combat.max_energy == 3
+        assert base_power_calls == 0
+        assert base_relic_calls == 0
+
+        # Add overriding relic (+2) and power (+1) mid-turn
+        energy_relic = _PlusTwoEnergyRelic()
+        combat.current_player_state.relics.append(energy_relic)
+        assert combat.max_energy == 5
+        assert encode_observation(combat)[3] == np.float32(5 / 10.0)
+
+        combat.player.powers[PowerId.BURROWED] = _PlusOneEnergyPower()
+        assert combat.max_energy == 6
+        assert encode_observation(combat)[3] == np.float32(6 / 10.0)
+
+        # Disabling the relic immediately drops its bonus
+        energy_relic.enabled = False
+        assert combat.max_energy == 4
+
+        # Switching acting_player_view isolates ally's max_energy
+        with combat.acting_player_view(ally):
+            assert combat.max_energy == 3
+            ally.powers[PowerId.BURROWED] = _PlusOneEnergyPower()
+            assert combat.max_energy == 4
+            assert encode_observation(combat)[3] == np.float32(4 / 10.0)
+
+        # Back to primary player
+        assert combat.max_energy == 4
+
+    def test_run_env_encode_obs_matches_direct_combat_encoding(self):
+        """STS2RunEnv._encode_obs writes the combat slice in place with exact
+        float32 parity against encode_observation(combat)."""
+        from sts2_env.gym_env.run_env import (
+            OBS_VALUE_HIGH,
+            OBS_VALUE_LOW,
+            STS2RunEnv,
+        )
+
+        env = STS2RunEnv(character_id="Ironclad")
+        obs, info = env.reset(seed=42)
+        # Step to enter first combat room
+        for _ in range(5):
+            if env._mgr.get_combat_state() is not None:
+                break
+            mask = info["action_mask"]
+            valid = np.where(mask == 1)[0]
+            obs, _, terminated, truncated, info = env.step(int(valid[0]))
+            if terminated or truncated:
+                break
+
+        combat = env._mgr.get_combat_state()
+        assert combat is not None, "Expected to enter combat within 5 steps"
+
+        direct = encode_observation(combat)
+        expected_slice = np.clip(direct, OBS_VALUE_LOW, OBS_VALUE_HIGH)
+        run_obs = env._encode_obs()
+        assert np.array_equal(run_obs[:OBS_SIZE], expected_slice)
+

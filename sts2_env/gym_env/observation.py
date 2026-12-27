@@ -40,6 +40,8 @@ from sts2_env.core.constants import MAX_HAND_SIZE, MAX_ENEMIES
 CARD_IDS = list(CardId)
 NUM_CARD_IDS = len(CARD_IDS)
 _CARD_ID_TO_IDX = {cid: i for i, cid in enumerate(CARD_IDS)}
+_CARD_ID_NORM = {cid: (i + 1) / (NUM_CARD_IDS + 1) for i, cid in enumerate(CARD_IDS)}
+_DEFAULT_CARD_ID_NORM = 1.0 / (NUM_CARD_IDS + 1)
 
 # Player powers to track (6)
 PLAYER_POWERS = [
@@ -57,6 +59,7 @@ INTENT_TYPES = [
     IntentType.BUFF, IntentType.DEBUFF, IntentType.HEAL,
 ]
 NUM_INTENT_TYPES = len(INTENT_TYPES)
+_INTENT_TYPE_TO_IDX = {it: j for j, it in enumerate(INTENT_TYPES)}
 
 # Per-card features in hand
 CARD_FEATURES = 5  # card_id_norm, cost, damage, block, is_attack
@@ -106,74 +109,127 @@ OBS_SIZE = (
 )  # = 217
 
 
-def encode_observation(combat: CombatState) -> np.ndarray:
-    """Encode combat state as a compact flat float32 vector."""
-    obs = np.zeros(OBS_SIZE, dtype=np.float32)
-    idx = 0
+_HAND_START = 5 + NUM_PLAYER_POWERS
+_PILE_START = _HAND_START + MAX_HAND_SIZE * CARD_FEATURES
+_ENEMY_START = _PILE_START + PILE_FEATURES
+
+
+def encode_observation(
+    combat: CombatState,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
+    """Encode combat state as a compact flat float32 vector.
+
+    If *out* is provided, its first ``OBS_SIZE`` elements are zeroed and filled
+    in place, and *out* is returned.
+    """
+    if out is None:
+        obs = np.zeros(OBS_SIZE, dtype=np.float32)
+    else:
+        obs = out
+        if len(obs) == OBS_SIZE:
+            obs.fill(0.0)
+        else:
+            obs[:OBS_SIZE] = 0.0
+
+    player = combat.player
+    player_state = combat.current_player_state
+    hand = player_state.hand
+    enemies = combat.enemies
+    enemy_ais = combat.enemy_ais
 
     # --- Player state (5: hp, block, energy, max_energy, stars) ---
-    obs[idx] = combat.player.current_hp / combat.player.max_hp if combat.player.max_hp > 0 else 0.0
-    obs[idx + 1] = combat.player.block / 50.0
-    obs[idx + 2] = combat.energy / 10.0
-    obs[idx + 3] = combat.max_energy / 10.0
-    obs[idx + 4] = combat.stars / 5.0
-    idx += 5
+    player_max_hp = player.max_hp
+    obs[0] = player.current_hp / player_max_hp if player_max_hp > 0 else 0.0
+    obs[1] = player.block / 50.0
+    obs[2] = player_state.energy / 10.0
+    obs[3] = combat.max_energy / 10.0
+    obs[4] = player_state.stars / 5.0
 
     # --- Player powers (6) ---
-    for pid in PLAYER_POWERS:
-        obs[idx] = combat.player.get_power_amount(pid) / 20.0
-        idx += 1
+    player_powers = player.powers
+    if player_powers:
+        idx = 5
+        for pid in PLAYER_POWERS:
+            power = player_powers.get(pid)
+            if power:
+                obs[idx] = power.amount / 20.0
+            idx += 1
 
     # --- Hand cards (10 * 5 = 50) ---
-    for i in range(MAX_HAND_SIZE):
-        if i < len(combat.hand):
-            card = combat.hand[i]
-            obs[idx] = (_CARD_ID_TO_IDX.get(card.card_id, 0) + 1) / (NUM_CARD_IDS + 1)
-            obs[idx + 1] = max(0, card.cost) / 5.0
-            obs[idx + 2] = (card.base_damage or 0) / 50.0
-            obs[idx + 3] = (card.base_block or 0) / 50.0
-            obs[idx + 4] = 1.0 if card.is_attack else 0.0
+    hand_count = len(hand)
+    if hand_count > MAX_HAND_SIZE:
+        hand_count = MAX_HAND_SIZE
+    idx = _HAND_START
+    card_id_norm = _CARD_ID_NORM
+    default_card_id_norm = _DEFAULT_CARD_ID_NORM
+    for i in range(hand_count):
+        card = hand[i]
+        obs[idx] = card_id_norm.get(card.card_id, default_card_id_norm)
+        cost = card.cost
+        obs[idx + 1] = cost / 5.0 if cost > 0 else 0.0
+        obs[idx + 2] = (card.base_damage or 0) / 50.0
+        obs[idx + 3] = (card.base_block or 0) / 50.0
+        obs[idx + 4] = 1.0 if card.is_attack else 0.0
         idx += CARD_FEATURES
 
     # --- Pile summaries (6) ---
-    obs[idx] = len(combat.draw_pile) / 20.0
-    obs[idx + 1] = len(combat.discard_pile) / 20.0
-    obs[idx + 2] = len(combat.exhaust_pile) / 20.0
-    # Keep the last three pile-summary dimensions zeroed so simulator and
-    # bridge observations stay aligned even though the bridge only exposes
-    # aggregate pile counts.
-    obs[idx + 3] = 0.0
-    obs[idx + 4] = 0.0
-    obs[idx + 5] = 0.0
-    idx += PILE_FEATURES
+    obs[_PILE_START] = len(player_state.draw) / 20.0
+    obs[_PILE_START + 1] = len(player_state.discard) / 20.0
+    obs[_PILE_START + 2] = len(player_state.exhaust) / 20.0
+    # Last three pile-summary dimensions remain zeroed so simulator and bridge
+    # observations stay aligned.
 
-    # --- Enemies (5 * 27 = 135) ---
-    for i in range(MAX_ENEMIES):
-        if i < len(combat.enemies):
-            enemy = combat.enemies[i]
-            obs[idx] = 1.0 if enemy.is_alive else 0.0
-            obs[idx + 1] = enemy.current_hp / enemy.max_hp if enemy.max_hp > 0 else 0.0
-            obs[idx + 2] = enemy.block / 50.0
+    # --- Enemies (5 * 30 = 150) ---
+    enemy_count = len(enemies)
+    if enemy_count > MAX_ENEMIES:
+        enemy_count = MAX_ENEMIES
+    idx = _ENEMY_START
+    intent_type_to_idx = _INTENT_TYPE_TO_IDX
+    slot_offsets = _ENEMY_INTENT_SLOT_OFFSETS
+    powers_offset = _ENEMY_POWERS_OFFSET
+    for i in range(enemy_count):
+        enemy = enemies[i]
+        is_alive = enemy.is_alive
+        if is_alive:
+            obs[idx] = 1.0
+        enemy_max_hp = enemy.max_hp
+        obs[idx + 1] = enemy.current_hp / enemy_max_hp if enemy_max_hp > 0 else 0.0
+        obs[idx + 2] = enemy.block / 50.0
 
-            # Intent encoding: one slot per intent, each slot =
-            # onehot(NUM_INTENT_TYPES) + damage + hits.  A single move can
-            # carry several intents (e.g. attack + buff); unused slots stay
-            # zero.  Extra intents beyond MAX_INTENTS_PER_MOVE are dropped.
-            ai = combat.enemy_ais.get(enemy.combat_id)
-            if ai is not None and enemy.is_alive:
-                move = ai.current_move
-                for k, intent in enumerate(move.intents[:MAX_INTENTS_PER_MOVE]):
-                    base = idx + _ENEMY_INTENT_SLOT_OFFSETS[k]
-                    for j, it in enumerate(INTENT_TYPES):
-                        if intent.intent_type == it:
-                            obs[base + j] = 1.0
+        # Intent encoding: one slot per intent, each slot =
+        # onehot(NUM_INTENT_TYPES) + damage + hits.  A single move can
+        # carry several intents (e.g. attack + buff); unused slots stay
+        # zero.  Extra intents beyond MAX_INTENTS_PER_MOVE are dropped.
+        if is_alive:
+            ai = enemy_ais.get(enemy.combat_id)
+            if ai is not None:
+                intents = ai.current_move.intents
+                intent_count = len(intents)
+                if intent_count > MAX_INTENTS_PER_MOVE:
+                    intent_count = MAX_INTENTS_PER_MOVE
+                for k in range(intent_count):
+                    intent = intents[k]
+                    base = idx + slot_offsets[k]
+                    j = intent_type_to_idx.get(intent.intent_type)
+                    if j is not None:
+                        obs[base + j] = 1.0
                     obs[base + NUM_INTENT_TYPES] = intent.damage / 30.0
                     obs[base + NUM_INTENT_TYPES + 1] = intent.hits / 5.0
 
-            # Enemy powers
-            obs[idx + _ENEMY_POWERS_OFFSET] = enemy.get_power_amount(PowerId.VULNERABLE) / 10.0
-            obs[idx + _ENEMY_POWERS_OFFSET + 1] = enemy.get_power_amount(PowerId.WEAK) / 10.0
-            obs[idx + _ENEMY_POWERS_OFFSET + 2] = enemy.get_power_amount(PowerId.STRENGTH) / 10.0
+        # Enemy powers
+        enemy_powers = enemy.powers
+        if enemy_powers:
+            power = enemy_powers.get(PowerId.VULNERABLE)
+            if power:
+                obs[idx + powers_offset] = power.amount / 10.0
+            power = enemy_powers.get(PowerId.WEAK)
+            if power:
+                obs[idx + powers_offset + 1] = power.amount / 10.0
+            power = enemy_powers.get(PowerId.STRENGTH)
+            if power:
+                obs[idx + powers_offset + 2] = power.amount / 10.0
+
         idx += ENEMY_FEATURES
 
     return obs

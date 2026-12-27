@@ -614,18 +614,67 @@ def modify_hand_draw(
 
 # ─── Max Energy Modification ───────────────────────────────────────────
 
+_POWER_INSTANCE_CLS: type | None = None
+_RELIC_INSTANCE_CLS: type | None = None
+
+
 def modify_max_energy(
     base_energy: int,
     combat: CombatState,
     energy_owner: Creature | None = None,
 ) -> int:
     """Modify max energy (e.g. from relics)."""
+    global _POWER_INSTANCE_CLS, _RELIC_INSTANCE_CLS
+    if _POWER_INSTANCE_CLS is None:
+        from sts2_env.powers.base import PowerInstance
+        from sts2_env.relics.base import RelicInstance
+
+        _POWER_INSTANCE_CLS = PowerInstance
+        _RELIC_INSTANCE_CLS = RelicInstance
+
     energy = base_energy
     target = energy_owner if energy_owner is not None else combat.player
-    for owner, listener, _is_relic in _get_hook_listeners(combat, "modify_max_energy"):
-        if owner is not target:
-            continue
-        energy = listener.modify_max_energy(owner, energy)
+
+    powers = target.powers
+    if powers:
+        base_power_fn = _POWER_INSTANCE_CLS.modify_max_energy
+        for power in powers.values():
+            cls_fn = getattr(type(power), "modify_max_energy", None)
+            if cls_fn is base_power_fn or cls_fn is None:
+                inst_dict = getattr(power, "__dict__", None)
+                if not inst_dict or "modify_max_energy" not in inst_dict:
+                    continue
+            energy = power.modify_max_energy(target, energy)
+
+    state_lookup = getattr(combat, "combat_player_state_for", None)
+    if state_lookup is not None:
+        state = state_lookup(target)
+        relics = state.relics if state is not None else ()
+    else:
+        player_states = getattr(combat, "combat_player_states", None)
+        if player_states is not None:
+            relics = ()
+            for state in player_states:
+                if state.creature is target:
+                    relics = getattr(state, "relics", ())
+                    break
+        elif target is combat.player:
+            relics = getattr(combat, "relics", ())
+        else:
+            relics = ()
+
+    if relics:
+        base_relic_fn = _RELIC_INSTANCE_CLS.modify_max_energy
+        for relic in relics:
+            if not getattr(relic, "enabled", True):
+                continue
+            cls_fn = getattr(type(relic), "modify_max_energy", None)
+            if cls_fn is base_relic_fn or cls_fn is None:
+                inst_dict = getattr(relic, "__dict__", None)
+                if not inst_dict or "modify_max_energy" not in inst_dict:
+                    continue
+            energy = relic.modify_max_energy(target, energy)
+
     return max(0, energy)
 
 
