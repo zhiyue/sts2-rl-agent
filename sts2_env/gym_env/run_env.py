@@ -721,9 +721,7 @@ class STS2RunEnv(gymnasium.Env):
         # ---- Combat observation (217 dims) ----
         combat = mgr.get_combat_state()
         if combat is not None:
-            combat_obs = encode_observation(combat)
-            n = min(len(combat_obs), COMBAT_OBS_SIZE)
-            obs[:n] = combat_obs[:n]
+            encode_observation(combat, out=obs[:COMBAT_OBS_SIZE])
 
         # ---- Run-level state (20 dims) ----
         rs = mgr.run_state

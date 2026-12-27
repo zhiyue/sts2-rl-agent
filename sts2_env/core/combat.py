@@ -69,7 +69,7 @@ from sts2_env.core.enums import (
     TargetType,
     ValueProp,
 )
-from sts2_env.core.hooks import should_play
+from sts2_env.core.hooks import modify_max_energy, should_play
 from sts2_env.core.rng import INT_MAX, Rng
 from sts2_env.core.selection import CardChoiceOption, PendingCardChoice
 from sts2_env.potions.base import PotionInstance
@@ -293,9 +293,13 @@ class CombatState:
 
     @property
     def max_energy(self) -> int:
-        from sts2_env.core.hooks import modify_max_energy
-
-        return modify_max_energy(self.base_max_energy, self)
+        state = self.current_player_state
+        player = self.player
+        if not player.powers:
+            relics = state.relics
+            if not relics or not any(getattr(relic, "enabled", True) for relic in relics):
+                return max(0, state.base_max_energy)
+        return modify_max_energy(state.base_max_energy, self, energy_owner=player)
 
     @property
     def current_energy(self) -> int:
