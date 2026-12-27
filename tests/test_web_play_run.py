@@ -458,3 +458,46 @@ def test_web_play_run_html_uses_in_place_reconciliation_and_a11y_regions() -> No
     assert "reconcileChildren" in html
     assert "handleDelegatedActionClick" in html
 
+
+def test_web_play_run_html_deck_is_focusable_scroll_region() -> None:
+    class _DeckRegionParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.deck_attrs: dict[str, str | None] | None = None
+            self._current_heading_id: str | None = None
+            self._current_heading_chunks: list[str] = []
+            self.headings_by_id: dict[str, str] = {}
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            if attr_map.get("id") == "deck":
+                self.deck_attrs = attr_map
+            if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} and attr_map.get("id"):
+                self._current_heading_id = attr_map["id"]
+                self._current_heading_chunks = []
+
+        def handle_data(self, data: str) -> None:
+            if self._current_heading_id is not None:
+                self._current_heading_chunks.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} and self._current_heading_id is not None:
+                self.headings_by_id[self._current_heading_id] = "".join(
+                    self._current_heading_chunks
+                ).strip()
+                self._current_heading_id = None
+                self._current_heading_chunks = []
+
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+    parser = _DeckRegionParser()
+    parser.feed(html)
+
+    assert parser.deck_attrs is not None
+    assert parser.deck_attrs.get("tabindex") == "0"
+    assert parser.deck_attrs.get("role") == "region"
+    labelled_by = parser.deck_attrs.get("aria-labelledby")
+    assert labelled_by == "deckHeading"
+    assert parser.headings_by_id.get(labelled_by) == "Deck"
+    assert ".inventory:focus-visible" in html
+
+
