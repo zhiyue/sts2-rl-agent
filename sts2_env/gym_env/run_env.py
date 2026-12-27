@@ -296,6 +296,83 @@ class STS2RunEnv(gymnasium.Env):
         #: Set when the episode ends (terminated or truncated). While set,
         #: step() raises ClosedEnvironmentError and the run manager is frozen.
         self._episode_ended: bool = False
+        self._cached_action_mask: np.ndarray | None = None
+        self._cached_action_mask_key: tuple[Any, ...] | None = None
+
+    def _invalidate_action_mask_cache(self) -> None:
+        self._cached_action_mask = None
+        self._cached_action_mask_key = None
+
+    def _action_mask_cache_key(self) -> tuple[Any, ...]:
+        mgr = self._mgr
+        if mgr is None:
+            return (None, self._episode_ended, self._step_count)
+        phase = mgr.phase
+        is_over = mgr.is_over
+        run_pending = mgr.run_state.pending_choice
+        run_pending_key = (
+            (id(run_pending), len(run_pending.selected_indices))
+            if run_pending is not None
+            else None
+        )
+        combat = mgr.get_combat_state()
+        if combat is not None:
+            combat_pending = combat.pending_choice
+            combat_pending_key = (
+                (id(combat_pending), len(combat_pending.selected_indices))
+                if combat_pending is not None
+                else None
+            )
+            alive_players_key = (
+                tuple(state.creature.is_alive for state in combat.combat_player_states)
+                if len(combat.combat_player_states) > 1
+                else None
+            )
+            combat_key: tuple[Any, ...] | None = (
+                id(combat),
+                combat.is_over,
+                combat_pending_key,
+                combat.turn_count,
+                combat.energy,
+                len(combat.hand),
+                alive_players_key,
+            )
+        else:
+            combat_key = None
+        return (
+            id(mgr),
+            self._episode_ended,
+            self._step_count,
+            phase,
+            is_over,
+            mgr._selected_combat_player_id,
+            run_pending_key,
+            combat_key,
+        )
+
+    @staticmethod
+    def _get_controllable_combat_states(combat: Any) -> list[Any]:
+        return [
+            state for state in combat.combat_player_states
+            if state.creature.is_alive and getattr(state.creature, "is_player", False)
+        ]
+
+    def _resolve_combat_player_selection(self, combat: Any) -> tuple[Any, list[Any]]:
+        """Mirror RunManager._actions_combat player selection order without building action dicts."""
+        mgr = self._mgr
+        assert mgr is not None
+        controllable_states = self._get_controllable_combat_states(combat)
+        if not controllable_states:
+            return combat.primary_player, controllable_states
+        selected_state = next(
+            (
+                state for state in controllable_states
+                if state.player_state.player_id == mgr._selected_combat_player_id
+            ),
+            controllable_states[0],
+        )
+        mgr._selected_combat_player_id = selected_state.player_state.player_id
+        return selected_state.creature, controllable_states
 
     # ------------------------------------------------------------------
     # Gymnasium API
@@ -316,6 +393,7 @@ class STS2RunEnv(gymnasium.Env):
         )
         self._step_count = 0
         self._episode_ended = False
+        self._invalidate_action_mask_cache()
 
         obs = self._encode_obs()
         info = self._build_info()
@@ -331,31 +409,33 @@ class STS2RunEnv(gymnasium.Env):
             )
         assert self._mgr is not None, "Must call reset() before step()"
         self._step_count += 1
+        self._invalidate_action_mask_cache()
 
         reward = 0.0
         phase = self._mgr.phase
-        actions = self._mgr.get_available_actions()
 
         # ---- dispatch action to RunManager ----
         try:
-            if phase != RunManager.PHASE_COMBAT and any(a.get("action") in {"choose", "confirm_choice"} for a in actions):
-                self._step_noncombat_choice(action)
-            elif phase == RunManager.PHASE_COMBAT:
+            if phase == RunManager.PHASE_COMBAT:
                 self._step_combat(action)
-            elif phase == RunManager.PHASE_MAP_CHOICE:
-                self._step_map_choice(action)
-            elif phase == RunManager.PHASE_CARD_REWARD:
-                self._step_card_reward(action)
-            elif phase == RunManager.PHASE_BOSS_RELIC:
-                self._step_boss_relic(action)
-            elif phase == RunManager.PHASE_SHOP:
-                self._step_shop(action)
-            elif phase == RunManager.PHASE_REST_SITE:
-                self._step_rest_site(action)
-            elif phase == RunManager.PHASE_EVENT:
-                self._step_event(action)
-            elif phase == RunManager.PHASE_TREASURE:
-                self._step_treasure()
+            else:
+                actions = self._mgr.get_available_actions()
+                if any(a.get("action") in {"choose", "confirm_choice"} for a in actions):
+                    self._step_noncombat_choice(action)
+                elif phase == RunManager.PHASE_MAP_CHOICE:
+                    self._step_map_choice(action, actions)
+                elif phase == RunManager.PHASE_CARD_REWARD:
+                    self._step_card_reward(action, actions)
+                elif phase == RunManager.PHASE_BOSS_RELIC:
+                    self._step_boss_relic(action)
+                elif phase == RunManager.PHASE_SHOP:
+                    self._step_shop(action, actions)
+                elif phase == RunManager.PHASE_REST_SITE:
+                    self._step_rest_site(action, actions)
+                elif phase == RunManager.PHASE_EVENT:
+                    self._step_event(action, actions)
+                elif phase == RunManager.PHASE_TREASURE:
+                    self._step_treasure()
         except Exception:
             # Guard against simulation bugs so the episode can finish.
             # Force-end as a loss if the run is not already over.
@@ -393,106 +473,111 @@ class STS2RunEnv(gymnasium.Env):
 
         Required by *sb3-contrib* ``MaskablePPO``.
         """
+        cache_key = self._action_mask_cache_key()
+        if (
+            self._cached_action_mask is not None
+            and self._cached_action_mask_key == cache_key
+        ):
+            return self._cached_action_mask.copy()
+
         layout = _LAYOUT
         mask = np.zeros(layout.total_actions, dtype=np.int8)
 
         if self._mgr is None or self._episode_ended or self._mgr.is_over:
             # Fallback: unmask a single action so sampling never fails.
             mask[0] = 1
-            return mask
+            self._cached_action_mask = mask
+            self._cached_action_mask_key = cache_key
+            return mask.copy()
 
         phase = self._mgr.phase
-        actions = self._mgr.get_available_actions()
 
-        if phase != RunManager.PHASE_COMBAT and any(a.get("action") in {"choose", "confirm_choice"} for a in actions):
-            if any(a.get("action") == "confirm_choice" for a in actions):
-                mask[layout.combat_start] = 1
-            choose_actions = [a for a in actions if a.get("action") == "choose"]
-            for i in range(min(len(choose_actions), layout.combat_size - 1)):
-                mask[layout.combat_start + 1 + i] = 1
-        elif phase == RunManager.PHASE_COMBAT:
+        if phase == RunManager.PHASE_COMBAT:
             combat = self._mgr.get_combat_state()
             if combat is not None:
-                selected_action = next(
-                    (a for a in actions if a.get("action") == "select_player" and a.get("selected")),
-                    None,
-                )
-                selected_owner = combat.primary_player
-                if selected_action is not None:
-                    for state in combat.combat_player_states:
-                        if state.player_state.player_id == selected_action.get("player_id"):
-                            selected_owner = state.creature
-                            break
+                if combat.is_over or combat.pending_choice is not None:
+                    selected_owner = combat.primary_player
+                    controllable_states: list[Any] = []
+                else:
+                    selected_owner, controllable_states = self._resolve_combat_player_selection(combat)
                 combat_mask = get_action_mask(combat, owner=selected_owner)
                 available_combat_slots = max(0, len(mask) - layout.combat_start)
                 n = min(len(combat_mask), layout.combat_size, available_combat_slots)
                 mask[layout.combat_start: layout.combat_start + n] = combat_mask[:n]
-                select_actions = [
-                    a for a in actions if a.get("action") == "select_player"
-                ]
-                for i in range(min(len(select_actions), layout.player_select_size)):
-                    mask[layout.player_select_start + i] = 1
+                if len(controllable_states) > 1:
+                    for i in range(min(len(controllable_states), layout.player_select_size)):
+                        mask[layout.player_select_start + i] = 1
             else:
                 mask[layout.combat_start] = 1  # end turn fallback
+        else:
+            actions = self._mgr.get_available_actions()
+            if any(a.get("action") in {"choose", "confirm_choice"} for a in actions):
+                if any(a.get("action") == "confirm_choice" for a in actions):
+                    mask[layout.combat_start] = 1
+                choose_actions = [a for a in actions if a.get("action") == "choose"]
+                for i in range(min(len(choose_actions), layout.combat_size - 1)):
+                    mask[layout.combat_start + 1 + i] = 1
 
-        elif phase == RunManager.PHASE_MAP_CHOICE:
-            n = min(len(actions), layout.map_size)
-            for i in range(n):
-                mask[layout.map_start + i] = 1
+            elif phase == RunManager.PHASE_MAP_CHOICE:
+                n = min(len(actions), layout.map_size)
+                for i in range(n):
+                    mask[layout.map_start + i] = 1
 
-        elif phase == RunManager.PHASE_CARD_REWARD:
-            if any(a.get("action") == "pick_potion" for a in actions):
-                mask[layout.card_reward_start] = 1
-                mask[layout.card_reward_start + 3] = 1
-            elif any(a.get("action") == "pick_relic_reward" for a in actions):
-                mask[layout.card_reward_start] = 1
-                mask[layout.card_reward_start + 3] = 1
-            else:
-                mask[layout.card_reward_start + 3] = 1
-                pick_actions = [a for a in actions if a.get("action") == "pick_card"]
-                for i in range(min(len(pick_actions), 3)):
-                    mask[layout.card_reward_start + i] = 1
-                extra_cards = max(0, len(pick_actions) - 3)
-                for i in range(min(extra_cards, layout.card_reward_extra_size)):
-                    mask[layout.card_reward_extra_start + i] = 1
-                if any(a.get("action") == "reroll_card_reward" for a in actions):
-                    mask[layout.card_reward_reroll] = 1
+            elif phase == RunManager.PHASE_CARD_REWARD:
+                if any(a.get("action") == "pick_potion" for a in actions):
+                    mask[layout.card_reward_start] = 1
+                    mask[layout.card_reward_start + 3] = 1
+                elif any(a.get("action") == "pick_relic_reward" for a in actions):
+                    mask[layout.card_reward_start] = 1
+                    mask[layout.card_reward_start + 3] = 1
+                else:
+                    mask[layout.card_reward_start + 3] = 1
+                    pick_actions = [a for a in actions if a.get("action") == "pick_card"]
+                    for i in range(min(len(pick_actions), 3)):
+                        mask[layout.card_reward_start + i] = 1
+                    extra_cards = max(0, len(pick_actions) - 3)
+                    for i in range(min(extra_cards, layout.card_reward_extra_size)):
+                        mask[layout.card_reward_extra_start + i] = 1
+                    if any(a.get("action") == "reroll_card_reward" for a in actions):
+                        mask[layout.card_reward_reroll] = 1
 
-        elif phase == RunManager.PHASE_BOSS_RELIC:
-            n = min(
-                sum(1 for a in actions if a.get("action") == "pick_relic"),
-                layout.boss_relic_size,
-            )
-            for i in range(n):
-                mask[layout.boss_relic_start + i] = 1
+            elif phase == RunManager.PHASE_BOSS_RELIC:
+                n = min(
+                    sum(1 for a in actions if a.get("action") == "pick_relic"),
+                    layout.boss_relic_size,
+                )
+                for i in range(n):
+                    mask[layout.boss_relic_start + i] = 1
 
-        elif phase == RunManager.PHASE_SHOP:
-            # Action 0 = leave (always valid when in shop)
-            mask[layout.shop_start] = 1
-            self._mask_shop(actions, mask)
+            elif phase == RunManager.PHASE_SHOP:
+                # Action 0 = leave (always valid when in shop)
+                mask[layout.shop_start] = 1
+                self._mask_shop(actions, mask)
 
-        elif phase == RunManager.PHASE_REST_SITE:
-            rest_actions = [
-                a for a in actions if a.get("action") == "rest_option"
-            ]
-            for i in range(min(len(rest_actions), layout.rest_size)):
-                mask[layout.rest_start + i] = 1
+            elif phase == RunManager.PHASE_REST_SITE:
+                rest_actions = [
+                    a for a in actions if a.get("action") == "rest_option"
+                ]
+                for i in range(min(len(rest_actions), layout.rest_size)):
+                    mask[layout.rest_start + i] = 1
 
-        elif phase == RunManager.PHASE_EVENT:
-            event_actions = [
-                a for a in actions if a.get("action") == "event_choice"
-            ]
-            for i in range(min(len(event_actions), layout.event_size)):
-                mask[layout.event_start + i] = 1
+            elif phase == RunManager.PHASE_EVENT:
+                event_actions = [
+                    a for a in actions if a.get("action") == "event_choice"
+                ]
+                for i in range(min(len(event_actions), layout.event_size)):
+                    mask[layout.event_start + i] = 1
 
-        elif phase == RunManager.PHASE_TREASURE:
-            mask[layout.treasure_start] = 1
+            elif phase == RunManager.PHASE_TREASURE:
+                mask[layout.treasure_start] = 1
 
         # Safety: guarantee at least one action is unmasked.
         if mask.sum() == 0:
             mask[0] = 1
 
-        return mask
+        self._cached_action_mask = mask
+        self._cached_action_mask_key = self._action_mask_cache_key()
+        return mask.copy()
 
     # ------------------------------------------------------------------
     # Action dispatch helpers
@@ -500,6 +585,7 @@ class STS2RunEnv(gymnasium.Env):
 
     def _step_combat(self, action: int) -> None:
         """Translate a unified action index into a RunManager combat action."""
+        self._invalidate_action_mask_cache()
         layout = _LAYOUT
         mgr = self._mgr
         assert mgr is not None
@@ -508,13 +594,15 @@ class STS2RunEnv(gymnasium.Env):
             return
 
         if layout.player_select_start <= action < layout.player_select_start + layout.player_select_size:
-            select_actions = [
-                a for a in mgr.get_available_actions()
-                if a.get("action") == "select_player"
-            ]
-            idx = action - layout.player_select_start
-            if 0 <= idx < len(select_actions):
-                mgr.take_action(select_actions[idx])
+            if combat.pending_choice is None:
+                controllable_states = self._get_controllable_combat_states(combat)
+                if len(controllable_states) > 1:
+                    idx = action - layout.player_select_start
+                    if 0 <= idx < len(controllable_states):
+                        mgr.take_action({
+                            "action": "select_player",
+                            "player_id": controllable_states[idx].player_state.player_id,
+                        })
             return
 
         local = max(0, min(action - layout.combat_start, layout.combat_size - 1))
@@ -560,21 +648,25 @@ class STS2RunEnv(gymnasium.Env):
                 mgr.run_state.player.current_hp = 0
                 mgr.run_state.lose_run()
 
-    def _step_map_choice(self, action: int) -> None:
+    def _step_map_choice(self, action: int, actions: list[dict] | None = None) -> None:
+        self._invalidate_action_mask_cache()
         layout = _LAYOUT
         mgr = self._mgr
         assert mgr is not None
-        actions = mgr.get_available_actions()
+        if actions is None:
+            actions = mgr.get_available_actions()
         if not actions:
             return
         local = max(0, min(action - layout.map_start, len(actions) - 1))
         mgr.take_action(actions[local])
 
-    def _step_card_reward(self, action: int) -> None:
+    def _step_card_reward(self, action: int, actions: list[dict] | None = None) -> None:
+        self._invalidate_action_mask_cache()
         layout = _LAYOUT
         mgr = self._mgr
         assert mgr is not None
-        actions = mgr.get_available_actions()
+        if actions is None:
+            actions = mgr.get_available_actions()
         if any(a.get("action") == "pick_potion" for a in actions):
             local = action - layout.card_reward_start
             if local == 0:
@@ -607,13 +699,15 @@ class STS2RunEnv(gymnasium.Env):
             mgr.take_action({"action": "pick_card", "index": local})
 
     def _step_boss_relic(self, action: int) -> None:
+        self._invalidate_action_mask_cache()
         layout = _LAYOUT
         mgr = self._mgr
         assert mgr is not None
         local = max(0, min(action - layout.boss_relic_start, layout.boss_relic_size - 1))
         mgr.take_action({"action": "pick_relic", "index": local})
 
-    def _step_shop(self, action: int) -> None:
+    def _step_shop(self, action: int, actions: list[dict] | None = None) -> None:
+        self._invalidate_action_mask_cache()
         layout = _LAYOUT
         mgr = self._mgr
         assert mgr is not None
@@ -626,7 +720,7 @@ class STS2RunEnv(gymnasium.Env):
         # Map local index to a concrete shop action from RunManager.
         # We build a canonical ordered list of buyable actions and pick by
         # index.  Action 0 = leave (handled above), 1-N = buy items.
-        buyable = self._get_shop_buy_actions()
+        buyable = self._get_shop_buy_actions(actions)
         idx = local - 1
         if 0 <= idx < len(buyable):
             mgr.take_action(buyable[idx])
@@ -634,24 +728,29 @@ class STS2RunEnv(gymnasium.Env):
             # Index out of range -- just leave the shop.
             mgr.take_action({"action": "leave_shop"})
 
-    def _step_rest_site(self, action: int) -> None:
+    def _step_rest_site(self, action: int, actions: list[dict] | None = None) -> None:
+        self._invalidate_action_mask_cache()
         layout = _LAYOUT
         mgr = self._mgr
         assert mgr is not None
-        actions = [
-            a for a in mgr.get_available_actions()
+        if actions is None:
+            actions = mgr.get_available_actions()
+        rest_actions = [
+            a for a in actions
             if a.get("action") == "rest_option"
         ]
-        if not actions:
+        if not rest_actions:
             return
-        local = max(0, min(action - layout.rest_start, len(actions) - 1))
-        mgr.take_action(actions[local])
+        local = max(0, min(action - layout.rest_start, len(rest_actions) - 1))
+        mgr.take_action(rest_actions[local])
 
-    def _step_event(self, action: int) -> None:
+    def _step_event(self, action: int, actions: list[dict] | None = None) -> None:
+        self._invalidate_action_mask_cache()
         layout = _LAYOUT
         mgr = self._mgr
         assert mgr is not None
-        actions = mgr.get_available_actions()
+        if actions is None:
+            actions = mgr.get_available_actions()
         if any(a.get("action") in {"choose", "confirm_choice"} for a in actions):
             local = max(0, min(action - layout.combat_start, layout.combat_size - 1))
             if local == 0:
@@ -660,16 +759,17 @@ class STS2RunEnv(gymnasium.Env):
                 mgr.take_action({"action": "choose", "index": local - 1})
             return
 
-        actions = [
+        event_actions = [
             a for a in actions
             if a.get("action") == "event_choice"
         ]
-        if not actions:
+        if not event_actions:
             return
-        local = max(0, min(action - layout.event_start, len(actions) - 1))
-        mgr.take_action(actions[local])
+        local = max(0, min(action - layout.event_start, len(event_actions) - 1))
+        mgr.take_action(event_actions[local])
 
     def _step_noncombat_choice(self, action: int) -> None:
+        self._invalidate_action_mask_cache()
         mgr = self._mgr
         assert mgr is not None
         layout = _LAYOUT
@@ -680,6 +780,7 @@ class STS2RunEnv(gymnasium.Env):
             mgr.take_action({"action": "choose", "index": local - 1})
 
     def _step_treasure(self) -> None:
+        self._invalidate_action_mask_cache()
         mgr = self._mgr
         assert mgr is not None
         mgr.take_action({"action": "collect"})
@@ -688,12 +789,14 @@ class STS2RunEnv(gymnasium.Env):
     # Shop helpers
     # ------------------------------------------------------------------
 
-    def _get_shop_buy_actions(self) -> list[dict]:
+    def _get_shop_buy_actions(self, actions: list[dict] | None = None) -> list[dict]:
         """Return the ordered list of buyable shop actions (excludes leave)."""
         mgr = self._mgr
         assert mgr is not None
+        if actions is None:
+            actions = mgr.get_available_actions()
         return [
-            a for a in mgr.get_available_actions()
+            a for a in actions
             if a.get("action") not in ("leave_shop",)
         ]
 
