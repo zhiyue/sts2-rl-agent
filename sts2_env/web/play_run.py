@@ -7,6 +7,7 @@ import json
 import random
 import threading
 import webbrowser
+from collections.abc import Iterable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,6 +39,10 @@ from sts2_env.run.shop import is_shop_entry_available
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+CUSTOM_REQUEST_HEADER = "X-STS2-Request"
+CUSTOM_REQUEST_HEADER_VALUE = "1"
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+WILDCARD_HOSTS = {"0.0.0.0", "::", ""}
 STATE_SESSION_ID = "default"
 START_PHASE = "START"
 START_PHASE_LABEL = "Start"
@@ -571,20 +576,166 @@ def _inventory(mgr: RunManager) -> dict:
     }
 
 
+def _normalize_host_entries(host: str, port: int) -> set[str]:
+    normalized = host.strip().lower()
+    if not normalized:
+        return set()
+
+    if normalized.startswith("["):
+        if "]:" in normalized:
+            entries = {normalized}
+            if port == 80 and normalized.endswith(":80"):
+                entries.add(normalized[:-3])
+            return entries
+        bare = normalized.strip("[]")
+        entries = {f"[{bare}]:{port}"}
+        if port == 80:
+            entries.add(f"[{bare}]")
+        return entries
+
+    if normalized.count(":") > 1:
+        entries = {f"[{normalized}]:{port}"}
+        if port == 80:
+            entries.add(f"[{normalized}]")
+        return entries
+
+    if ":" in normalized:
+        entries = {normalized}
+        if port == 80 and normalized.endswith(":80"):
+            entries.add(normalized[:-3])
+        return entries
+
+    entries = {f"{normalized}:{port}"}
+    if port == 80:
+        entries.add(normalized)
+    return entries
+
+
+def _canonical_http_authority(authority: str, port: int) -> str:
+    normalized = authority.strip().lower()
+    if port == 80 and not normalized.endswith(":80"):
+        return f"{normalized}:80"
+    return normalized
+
+
+def build_allowed_hosts(
+    bind_host: str,
+    port: int,
+    allowed_hosts: Iterable[str] | None = None,
+) -> frozenset[str]:
+    """Build the set of allowed Host header values for a server bind address.
+
+    Loopback binds allow ``127.0.0.1``, ``localhost``, and ``[::1]`` on the
+    bound port. Wildcard binds (such as ``0.0.0.0`` or ``::``) do not allow
+    arbitrary Host headers; they still restrict requests to loopback hosts
+    unless explicit ``allowed_hosts`` entries are provided.
+    """
+    normalized_bind = bind_host.strip().lower().strip("[]")
+    hosts: set[str] = set()
+
+    if normalized_bind in LOOPBACK_HOSTS or normalized_bind in WILDCARD_HOSTS:
+        for loopback_host in LOOPBACK_HOSTS:
+            hosts.update(_normalize_host_entries(loopback_host, port))
+    else:
+        hosts.update(_normalize_host_entries(bind_host, port))
+
+    if allowed_hosts is not None:
+        for entry in allowed_hosts:
+            hosts.update(_normalize_host_entries(entry, port))
+
+    return frozenset(hosts)
+
+
 class PlayRunHandler(BaseHTTPRequestHandler):
     session = RunSession()
 
+    def _active_session(self) -> RunSession:
+        return getattr(self.server, "session", self.session)
+
+    def _allowed_hosts(self) -> frozenset[str]:
+        configured = getattr(self.server, "allowed_hosts", None)
+        if configured is not None:
+            return configured
+        bind_host = str(self.server.server_address[0])
+        return build_allowed_hosts(bind_host, self.server.server_port)
+
+    def _single_header(self, name: str) -> tuple[bool, str | None]:
+        values = self.headers.get_all(name)
+        if not values:
+            return True, None
+        if len(values) != 1:
+            return False, None
+        return True, values[0].strip()
+
+    def _validate_request(self, *, require_csrf: bool) -> bool:
+        ok, raw_host = self._single_header("Host")
+        if not ok or not raw_host:
+            self.send_error(HTTPStatus.FORBIDDEN, "Missing or invalid Host header.")
+            return False
+
+        normalized_host = raw_host.lower()
+        allowed_hosts = self._allowed_hosts()
+        if normalized_host not in allowed_hosts:
+            self.send_error(HTTPStatus.FORBIDDEN, "Untrusted Host header.")
+            return False
+
+        if not require_csrf:
+            return True
+
+        ok, fetch_site = self._single_header("Sec-Fetch-Site")
+        if not ok or (fetch_site is not None and fetch_site.lower() != "same-origin"):
+            self.send_error(HTTPStatus.FORBIDDEN, "Cross-site request blocked.")
+            return False
+
+        ok, origin = self._single_header("Origin")
+        if not ok:
+            self.send_error(HTTPStatus.FORBIDDEN, "Invalid Origin header.")
+            return False
+        if origin is not None:
+            parsed_origin = urlparse(origin)
+            origin_netloc = parsed_origin.netloc.lower()
+            port = self.server.server_port
+            if (
+                parsed_origin.scheme.lower() != "http"
+                or not origin_netloc
+                or parsed_origin.path
+                or parsed_origin.params
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or parsed_origin.username is not None
+                or parsed_origin.password is not None
+                or origin_netloc not in allowed_hosts
+                or _canonical_http_authority(origin_netloc, port)
+                != _canonical_http_authority(normalized_host, port)
+            ):
+                self.send_error(HTTPStatus.FORBIDDEN, "Untrusted Origin header.")
+                return False
+
+        ok, custom_header = self._single_header(CUSTOM_REQUEST_HEADER)
+        if not ok or custom_header != CUSTOM_REQUEST_HEADER_VALUE:
+            self.send_error(
+                HTTPStatus.FORBIDDEN,
+                f"Missing or invalid {CUSTOM_REQUEST_HEADER} header.",
+            )
+            return False
+
+        return True
+
     def do_GET(self) -> None:
+        if not self._validate_request(require_csrf=False):
+            return
         path = urlparse(self.path).path
         if path == "/":
             self._send_file(STATIC_DIR / "play_run.html", "text/html; charset=utf-8")
             return
         if path == "/api/state":
-            self._send_json(self.session.state())
+            self._send_json(self._active_session().state())
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._validate_request(require_csrf=True):
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/new":
             query = parse_qs(parsed.query)
@@ -592,7 +743,7 @@ class PlayRunHandler(BaseHTTPRequestHandler):
             ascension = _optional_int(query.get("ascension", ["0"])[0]) or 0
             character = query.get("character", [CHARACTERS[DEFAULT_CHARACTER_INDEX]])[0]
             skip_neow = query.get("skip_neow", ["0"])[0] in {"1", "true", "yes"}
-            self._send_json(self.session.start(
+            self._send_json(self._active_session().start(
                 character=character,
                 seed=seed,
                 ascension=ascension,
@@ -602,7 +753,7 @@ class PlayRunHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/action":
             query = parse_qs(parsed.query)
             action_index = _optional_int(query.get("index", ["-1"])[0])
-            self._send_json(self.session.take_action(action_index if action_index is not None else -1))
+            self._send_json(self._active_session().take_action(action_index if action_index is not None else -1))
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -633,13 +784,36 @@ def _optional_int(value: str) -> int | None:
         return None
 
 
-def make_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), PlayRunHandler)
+def make_server(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> ThreadingHTTPServer:
+    """Create the local web UI server with Host/Origin/CSRF protection.
+
+    Accepted ``Host`` headers are derived from ``host`` (plus any explicit
+    ``allowed_hosts`` entries). Binding to wildcard addresses such as
+    ``0.0.0.0`` does not disable Host validation; only loopback hosts and
+    explicit ``allowed_hosts`` entries are accepted.
+    """
+    server = ThreadingHTTPServer((host, port), PlayRunHandler)
+    server.session = RunSession()
+    server.allowed_hosts = build_allowed_hosts(host, server.server_port, allowed_hosts)
+    return server
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Serve the STS2 full-run web UI.")
-    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help=(
+            "Bind host address. Explicit --host values govern accepted Host "
+            "headers; wildcard binds like 0.0.0.0 still restrict Host headers "
+            "to loopback addresses unless an explicit allowlist is configured."
+        ),
+    )
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--open", action="store_true", help="Open the UI in the default browser.")
     return parser.parse_args(argv)

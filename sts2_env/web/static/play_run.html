@@ -265,7 +265,12 @@
     const $ = (id) => document.getElementById(id);
 
     async function api(path, options = {}) {
-      const response = await fetch(path, options);
+      const method = (options.method || "GET").toUpperCase();
+      const headers = new Headers(options.headers || {});
+      if (method === "POST") {
+        headers.set("X-STS2-Request", "1");
+      }
+      const response = await fetch(path, { ...options, headers });
       if (!response.ok) throw new Error(await response.text());
       return response.json();
     }

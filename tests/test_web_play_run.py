@@ -1,12 +1,27 @@
 """Tests for the local full-run web UI state surface."""
 
+from contextlib import contextmanager
+import http.client
+import json
+import threading
+from typing import Iterator
+
+import pytest
+
 import sts2_env.events  # noqa: F401
 
 from sts2_env.core.enums import RoomType
 from sts2_env.potions.base import create_potion
 from sts2_env.run.events import get_event
 from sts2_env.run.run_manager import RunManager
-from sts2_env.web.play_run import RunSession, serialize_run
+from sts2_env.web.play_run import (
+    CUSTOM_REQUEST_HEADER,
+    CUSTOM_REQUEST_HEADER_VALUE,
+    RunSession,
+    build_allowed_hosts,
+    make_server,
+    serialize_run,
+)
 
 
 FULL_RUN_FLOW_SEED = 123
@@ -385,3 +400,271 @@ def test_web_session_can_continue_to_second_map_node_after_rewards() -> None:
     }
     assert state["phase"] in room_phases
     assert state["floor"] == 2
+
+
+@contextmanager
+def _running_web_server(
+    host: str = "127.0.0.1",
+    *,
+    allowed_hosts: list[str] | None = None,
+) -> Iterator[tuple[str, int]]:
+    server = make_server(host, 0, allowed_hosts=allowed_hosts)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield ("127.0.0.1" if host == "0.0.0.0" else host, port)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _http_request(
+    connect_host: str,
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    *,
+    omit_host: bool = False,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection(connect_host, port, timeout=5)
+    try:
+        conn.putrequest(method, path, skip_host=omit_host or (headers is not None and "Host" in headers))
+        for key, value in (headers or {}).items():
+            conn.putheader(key, value)
+        conn.endheaders()
+        response = conn.getresponse()
+        body = response.read()
+        resp_headers = {k.lower(): v for k, v in response.getheaders()}
+        return response.status, resp_headers, body
+    finally:
+        conn.close()
+
+
+def _get_state_json(connect_host: str, port: int) -> dict:
+    status, _, body = _http_request(
+        connect_host,
+        port,
+        "GET",
+        "/api/state",
+        headers={"Host": f"127.0.0.1:{port}"},
+    )
+    assert status == 200
+    return json.loads(body.decode("utf-8"))
+
+
+def test_http_valid_same_origin_requests_and_loopback_hosts() -> None:
+    with _running_web_server() as (connect_host, port):
+        for host_header in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+            status, headers, body = _http_request(
+                connect_host,
+                port,
+                "GET",
+                "/",
+                headers={"Host": host_header},
+            )
+            assert status == 200
+            assert "access-control-allow-origin" not in headers
+            assert b"X-STS2-Request" in body
+
+            status, headers, body = _http_request(
+                connect_host,
+                port,
+                "GET",
+                "/api/state",
+                headers={"Host": host_header},
+            )
+            assert status == 200
+            assert "access-control-allow-origin" not in headers
+            assert json.loads(body)["phase"] == "START"
+
+        status, headers, body = _http_request(
+            connect_host,
+            port,
+            "POST",
+            "/api/new?character=Ironclad&seed=1111",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Sec-Fetch-Site": "same-origin",
+                CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE,
+            },
+        )
+        assert status == 200
+        assert "access-control-allow-origin" not in headers
+        state = json.loads(body)
+        assert state["character"] == "Ironclad"
+        assert state["seed"] == 1111
+        assert state["screen"]["title"] == "Neow"
+
+        status, headers, body = _http_request(
+            connect_host,
+            port,
+            "POST",
+            "/api/action?index=0",
+            headers={
+                "Host": f"localhost:{port}",
+                "Origin": f"http://localhost:{port}",
+                "Sec-Fetch-Site": "same-origin",
+                CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE,
+            },
+        )
+        assert status == 200
+        assert "access-control-allow-origin" not in headers
+        next_state = json.loads(body)
+        assert next_state["screen"]["title"] != "Neow"
+
+
+def test_http_rejects_untrusted_and_missing_host_headers() -> None:
+    with _running_web_server() as (connect_host, port):
+        status, _, _ = _http_request(
+            connect_host,
+            port,
+            "POST",
+            "/api/new?character=Ironclad&seed=1111",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE,
+            },
+        )
+        assert status == 200
+
+        for path in ("/", "/api/state"):
+            status, headers, _ = _http_request(
+                connect_host,
+                port,
+                "GET",
+                path,
+                headers={"Host": f"untrusted.example:{port}"},
+            )
+            assert status in {403, 421}
+            assert "access-control-allow-origin" not in headers
+
+            status, _, _ = _http_request(
+                connect_host,
+                port,
+                "GET",
+                path,
+                omit_host=True,
+            )
+            assert status in {403, 421}
+
+        for path in ("/api/new?character=Silent&seed=4242", "/api/action?index=0"):
+            status, _, _ = _http_request(
+                connect_host,
+                port,
+                "POST",
+                path,
+                headers={
+                    "Host": f"untrusted.example:{port}",
+                    CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE,
+                },
+            )
+            assert status in {403, 421}
+
+        state = _get_state_json(connect_host, port)
+        assert state["character"] == "Ironclad"
+        assert state["seed"] == 1111
+        assert state["screen"]["title"] == "Neow"
+
+
+@pytest.mark.parametrize(
+    "bad_headers",
+    [
+        {"Origin": "https://untrusted.example", "Sec-Fetch-Site": "cross-site", CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE},
+        {"Origin": "https://untrusted.example", CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE},
+        {"Origin": "null", CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE},
+        {"Sec-Fetch-Site": "cross-site", CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE},
+        {"Sec-Fetch-Site": "same-site", CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE},
+        {"Sec-Fetch-Site": "none", CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE},
+        {"Sec-Fetch-Site": "same-origin"},
+        {CUSTOM_REQUEST_HEADER: "wrong"},
+    ],
+)
+def test_http_rejects_csrf_and_missing_custom_header_on_post(bad_headers: dict[str, str]) -> None:
+    with _running_web_server() as (connect_host, port):
+        status, _, _ = _http_request(
+            connect_host,
+            port,
+            "POST",
+            "/api/new?character=Ironclad&seed=1111",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE,
+            },
+        )
+        assert status == 200
+
+        request_headers = {"Host": f"127.0.0.1:{port}", **bad_headers}
+        for path in ("/api/new?character=Silent&seed=4242", "/api/action?index=0"):
+            status, headers, _ = _http_request(
+                connect_host,
+                port,
+                "POST",
+                path,
+                headers=request_headers,
+            )
+            assert status == 403
+            assert "access-control-allow-origin" not in headers
+
+        state = _get_state_json(connect_host, port)
+        assert state["character"] == "Ironclad"
+        assert state["seed"] == 1111
+        assert state["screen"]["title"] == "Neow"
+
+
+def test_http_rejects_mismatched_scheme_or_loopback_origin() -> None:
+    with _running_web_server() as (connect_host, port):
+        for origin in (
+            f"https://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+            f"http://127.0.0.1:{port + 1}",
+        ):
+            status, _, _ = _http_request(
+                connect_host,
+                port,
+                "POST",
+                "/api/new?character=Silent&seed=4242",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": origin,
+                    "Sec-Fetch-Site": "same-origin",
+                    CUSTOM_REQUEST_HEADER: CUSTOM_REQUEST_HEADER_VALUE,
+                },
+            )
+            assert status == 403
+
+        assert _get_state_json(connect_host, port)["phase"] == "START"
+
+
+def test_http_wildcard_bind_still_enforces_host_allowlist() -> None:
+    with _running_web_server("0.0.0.0") as (connect_host, port):
+        status, _, _ = _http_request(
+            connect_host,
+            port,
+            "GET",
+            "/api/state",
+            headers={"Host": f"untrusted.example:{port}"},
+        )
+        assert status in {403, 421}
+
+        status, _, _ = _http_request(
+            connect_host,
+            port,
+            "GET",
+            "/api/state",
+            headers={"Host": f"127.0.0.1:{port}"},
+        )
+        assert status == 200
+
+
+def test_build_allowed_hosts_for_explicit_host_and_allowlist() -> None:
+    assert build_allowed_hosts("192.168.1.50", 8765) == frozenset({"192.168.1.50:8765"})
+    assert build_allowed_hosts("0.0.0.0", 8765, ["mybox.local"]) == frozenset({
+        "127.0.0.1:8765",
+        "localhost:8765",
+        "[::1]:8765",
+        "mybox.local:8765",
+    })
