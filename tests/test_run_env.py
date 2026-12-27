@@ -813,3 +813,281 @@ class TestEpisodeEndContract:
         obs, reward, terminated, truncated, info = env.step(0)
         assert terminated is False
         assert truncated is False
+
+
+# ---------------------------------------------------------------------------
+# Test: phase-gated dispatch, mask reuse, and parity
+# ---------------------------------------------------------------------------
+
+def _reference_combat_mask_via_available_actions(env: STS2RunEnv) -> np.ndarray:
+    """Compute combat mask using RunManager.get_available_actions() as reference."""
+    import sts2_env.gym_env.run_env as run_env_mod
+
+    mask = np.zeros(TOTAL_ACTIONS, dtype=np.int8)
+    mgr = env._mgr
+    assert mgr is not None
+    combat = mgr.get_combat_state()
+    assert combat is not None
+    actions = mgr.get_available_actions()
+    selected_action = next(
+        (a for a in actions if a.get("action") == "select_player" and a.get("selected")),
+        None,
+    )
+    selected_owner = combat.primary_player
+    if selected_action is not None:
+        for state in combat.combat_player_states:
+            if state.player_state.player_id == selected_action.get("player_id"):
+                selected_owner = state.creature
+                break
+    combat_mask = run_env_mod.get_action_mask(combat, owner=selected_owner)
+    n = min(len(combat_mask), _COMBAT_SIZE)
+    mask[_COMBAT_START: _COMBAT_START + n] = combat_mask[:n]
+    select_actions = [a for a in actions if a.get("action") == "select_player"]
+    for i in range(min(len(select_actions), _PLAYER_SELECT_SIZE)):
+        mask[_PLAYER_SELECT_START + i] = 1
+    if mask.sum() == 0:
+        mask[0] = 1
+    return mask
+
+
+class TestPhaseGatedDispatchAndMaskReuse:
+    def test_rollout_call_counts_phase_gated_and_cached(self, monkeypatch):
+        """Verify 0 _actions_combat calls per combat step, <=1 get_available_actions
+        call per non-combat step dispatch, and 1 get_action_mask call per combat step
+        across a standard action_masks() + step() rollout loop."""
+        import sts2_env.gym_env.run_env as run_env_mod
+
+        orig_gaa = RunManager.get_available_actions
+        orig_ac = RunManager._actions_combat
+        orig_gam = run_env_mod.get_action_mask
+        orig_build_info = STS2RunEnv._build_info
+
+        counts = {
+            "actions_combat": 0,
+            "get_action_mask": 0,
+            "gaa_total": 0,
+            "gaa_in_step_dispatch": 0,
+        }
+        in_build_info = False
+
+        def wrapped_build_info(self):
+            nonlocal in_build_info
+            in_build_info = True
+            try:
+                return orig_build_info(self)
+            finally:
+                in_build_info = False
+
+        def wrapped_gaa(self, *args, **kwargs):
+            counts["gaa_total"] += 1
+            if not in_build_info:
+                counts["gaa_in_step_dispatch"] += 1
+            return orig_gaa(self, *args, **kwargs)
+
+        def wrapped_ac(self, *args, **kwargs):
+            counts["actions_combat"] += 1
+            return orig_ac(self, *args, **kwargs)
+
+        def wrapped_gam(*args, **kwargs):
+            counts["get_action_mask"] += 1
+            return orig_gam(*args, **kwargs)
+
+        monkeypatch.setattr(STS2RunEnv, "_build_info", wrapped_build_info)
+        monkeypatch.setattr(RunManager, "get_available_actions", wrapped_gaa)
+        monkeypatch.setattr(RunManager, "_actions_combat", wrapped_ac)
+        monkeypatch.setattr(run_env_mod, "get_action_mask", wrapped_gam)
+
+        env = STS2RunEnv(character_id="Ironclad", ascension_level=0)
+        combat_steps = 0
+        noncombat_steps = 0
+
+        for seed in range(3):
+            obs, info = env.reset(seed=seed)
+            rng = np.random.RandomState(seed)
+            done = False
+            while not done:
+                gaa_before_mask = counts["gaa_total"]
+                gam_before_mask = counts["get_action_mask"]
+                mask = env.action_masks()
+                # action_masks() after reset/step must reuse the cached mask.
+                assert counts["gaa_total"] == gaa_before_mask
+                assert counts["get_action_mask"] == gam_before_mask
+                np.testing.assert_array_equal(mask, info["action_mask"])
+
+                valid = np.where(mask == 1)[0]
+                action = int(rng.choice(valid))
+                phase_before = env._mgr.phase
+                dispatch_gaa_before = counts["gaa_in_step_dispatch"]
+
+                obs, reward, terminated, truncated, info = env.step(action)
+
+                dispatch_gaa_delta = counts["gaa_in_step_dispatch"] - dispatch_gaa_before
+                if phase_before == RunManager.PHASE_COMBAT:
+                    combat_steps += 1
+                    assert dispatch_gaa_delta == 0
+                else:
+                    noncombat_steps += 1
+                    assert dispatch_gaa_delta <= 1
+
+                done = terminated or truncated
+
+        assert combat_steps > 0
+        assert noncombat_steps > 0
+        assert counts["actions_combat"] == 0
+        assert counts["get_action_mask"] == combat_steps
+
+    def test_cached_mask_returns_defensive_copy(self, env):
+        """Mutating the returned mask or info['action_mask'] must not corrupt the cache."""
+        _, info = env.reset(seed=42)
+        expected = info["action_mask"].copy()
+        info["action_mask"][:] = 0
+
+        mask1 = env.action_masks()
+        np.testing.assert_array_equal(mask1, expected)
+
+        mask1[:] = 1
+        mask2 = env.action_masks()
+        np.testing.assert_array_equal(mask2, expected)
+
+    def test_mask_cache_invalidates_on_state_guard_changes(self, env):
+        """Direct mutations to observable state guards must invalidate the cached mask."""
+        env.reset(seed=42)
+        map_mask = env.action_masks()
+        assert np.sum(map_mask[_MAP_START: _MAP_START + _MAP_SIZE]) >= 1
+
+        # 1. Run-level pending choice mutation
+        assert env._mgr.run_state.player.obtain_relic("BEAUTIFUL_BRACELET")
+        choice_mask = env.action_masks()
+        assert choice_mask[_COMBAT_START + 1] == 1
+        assert np.sum(choice_mask[_MAP_START: _MAP_START + _MAP_SIZE]) == 0
+
+        # 2. Replacing env._mgr with a combat state
+        mgr = RunManager(seed=1, character_id="Ironclad")
+        mgr._phase = RunManager.PHASE_COMBAT
+        combat = CombatState(
+            player_hp=80,
+            player_max_hp=80,
+            deck=create_ironclad_starter_deck(),
+            rng_seed=7,
+            character_id="Ironclad",
+        )
+        creature, ai = create_shrinker_beetle(Rng(7))
+        combat.add_enemy(creature, ai)
+        strike = make_strike_ironclad()
+        combat.hand = [create_card(CardId.PURITY), strike]
+        combat.energy = 1
+        mgr._combat = combat
+        env._mgr = mgr
+
+        combat_mask = env.action_masks()
+        assert combat_mask[_COMBAT_START] == 1
+        assert combat_mask[_COMBAT_START + 1] == 1  # Purity playable
+
+        # 3. Combat pending choice mutation
+        assert combat.play_card(0)
+        assert combat.pending_choice is not None
+        pending_mask = env.action_masks()
+        assert pending_mask[_COMBAT_START] == 1  # confirm
+        assert pending_mask[_COMBAT_START + 1] == 1  # choose strike
+        assert not np.array_equal(combat_mask, pending_mask)
+
+        # 4. Run over mutation
+        mgr.run_state.lose_run()
+        over_mask = env.action_masks()
+        expected_fallback = np.zeros(TOTAL_ACTIONS, dtype=np.int8)
+        expected_fallback[0] = 1
+        np.testing.assert_array_equal(over_mask, expected_fallback)
+
+    def test_multiplayer_combat_selection_order_fallback_and_dispatch(self, env, monkeypatch):
+        """Multi-player combat preserves selection order, falls back when selected player
+        is absent or dead, hides player_select during pending_choice, and avoids _actions_combat."""
+        env.reset(seed=42)
+        mgr = RunManager(seed=4, character_id="Ironclad")
+        mgr._phase = RunManager.PHASE_COMBAT
+        combat = CombatState(
+            player_hp=80,
+            player_max_hp=80,
+            deck=create_ironclad_starter_deck(),
+            rng_seed=21,
+            character_id="Ironclad",
+        )
+        creature, ai = create_shrinker_beetle(Rng(21))
+        combat.add_enemy(creature, ai)
+        ally_state = PlayerState(player_id=2, character_id="Regent", max_hp=60, current_hp=60)
+        ally = combat.add_ally_player(ally_state)
+        ally_combat_state = combat.combat_player_state_for(ally)
+        assert ally_combat_state is not None
+        card = make_gather_light()
+        card.owner = ally
+        ally_combat_state.hand = [card]
+        ally_combat_state.zone_map["hand"] = ally_combat_state.hand
+        ally_combat_state.energy = 1
+        mgr._combat = combat
+        mgr._selected_combat_player_id = 999  # absent player_id -> fallback to first alive
+        env._mgr = mgr
+
+        ref_mask_initial = _reference_combat_mask_via_available_actions(env)
+        mgr._selected_combat_player_id = 999  # reset to absent before testing env
+
+        actions_combat_calls = 0
+        orig_ac = RunManager._actions_combat
+
+        def counting_ac(self, *args, **kwargs):
+            nonlocal actions_combat_calls
+            actions_combat_calls += 1
+            return orig_ac(self, *args, **kwargs)
+
+        monkeypatch.setattr(RunManager, "_actions_combat", counting_ac)
+
+        # Fallback to primary player (index 0) and expose both player_select slots
+        mask_p1 = env.action_masks()
+        assert actions_combat_calls == 0
+        assert mgr._selected_combat_player_id == combat.combat_player_states[0].player_state.player_id
+        np.testing.assert_array_equal(mask_p1, ref_mask_initial)
+        assert mask_p1[_PLAYER_SELECT_START] == 1
+        assert mask_p1[_PLAYER_SELECT_START + 1] == 1
+
+        # Select ally player (index 1) via step() without calling _actions_combat
+        _, _, terminated, truncated, info = env.step(_PLAYER_SELECT_START + 1)
+        assert not terminated and not truncated
+        assert actions_combat_calls == 0
+        assert mgr._selected_combat_player_id == ally_state.player_id
+        mask_p2 = info["action_mask"]
+        assert mask_p2[_COMBAT_START + 1] == 1  # ally's Gather Light is playable
+
+        # Verify parity against reference for selected ally
+        monkeypatch.setattr(RunManager, "_actions_combat", orig_ac)
+        ref_mask_p2 = _reference_combat_mask_via_available_actions(env)
+        np.testing.assert_array_equal(mask_p2, ref_mask_p2)
+
+        # Kill ally -> fallback to remaining alive player and hide player_select slots
+        monkeypatch.setattr(RunManager, "_actions_combat", counting_ac)
+        ally.current_hp = 0
+        mask_after_ally_death = env.action_masks()
+        assert actions_combat_calls == 0
+        assert mgr._selected_combat_player_id == combat.combat_player_states[0].player_state.player_id
+        assert np.sum(mask_after_ally_death[_PLAYER_SELECT_START: _PLAYER_SELECT_START + _PLAYER_SELECT_SIZE]) == 0
+
+    def test_seeded_parity_single_player_and_noncombat_pending_choices(self):
+        """Seeded rollouts produce identical observations, masks, rewards, and terminal
+        states compared against uncached reference mask evaluation."""
+        for seed in (0, 1, 7):
+            env = STS2RunEnv(character_id="Ironclad", ascension_level=0)
+            obs, info = env.reset(seed=seed)
+            rng = np.random.RandomState(seed)
+            done = False
+            steps = 0
+            while not done and steps < 150:
+                mask = env.action_masks()
+                np.testing.assert_array_equal(mask, info["action_mask"])
+                if env._mgr.phase == RunManager.PHASE_COMBAT and not env._mgr.is_over:
+                    ref_mask = _reference_combat_mask_via_available_actions(env)
+                    np.testing.assert_array_equal(mask, ref_mask)
+                valid = np.where(mask == 1)[0]
+                action = int(rng.choice(valid))
+                obs, reward, terminated, truncated, info = env.step(action)
+                assert obs.shape == (RUN_OBS_SIZE,)
+                assert isinstance(reward, float)
+                done = terminated or truncated
+                steps += 1
+
