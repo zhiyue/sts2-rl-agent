@@ -91,6 +91,16 @@
       gap: 8px;
       margin-top: 16px;
     }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .field label {
+      font-size: 13px;
+      color: var(--muted);
+    }
     .new-run button { grid-column: 1 / -1; }
     .notice {
       margin-top: 14px;
@@ -229,14 +239,20 @@
       <h1>STS2 Full Run</h1>
       <div class="meta" id="summary"></div>
       <div class="new-run">
-        <select id="character">
-          <option>Ironclad</option>
-          <option>Silent</option>
-          <option>Defect</option>
-          <option>Necrobinder</option>
-          <option>Regent</option>
-        </select>
-        <input id="seed" inputmode="numeric" placeholder="Seed">
+        <div class="field">
+          <label for="character">Character</label>
+          <select id="character">
+            <option>Ironclad</option>
+            <option>Silent</option>
+            <option>Defect</option>
+            <option>Necrobinder</option>
+            <option>Regent</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="seed">Seed</label>
+          <input id="seed" inputmode="numeric">
+        </div>
         <button class="primary" id="newRun">New Run</button>
       </div>
       <div class="notice" id="last">Loading...</div>
