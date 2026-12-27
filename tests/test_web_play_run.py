@@ -409,3 +409,17 @@ def test_play_run_html_constrains_mobile_grid_and_supports_keyboard_map_scroll()
     assert re.search(r"\.map:focus-visible\s*\{[^}]*outline:", html, re.DOTALL)
     assert '<div class="map" tabindex="0" role="region" aria-label="Act map">${rows}</div>' in html
 
+
+def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+
+    assert 'id="last" role="status" aria-live="polite" aria-atomic="true"' in html
+    assert 'id="error" role="alert" aria-atomic="true"' in html
+    assert '<h2 id="screenTitle" tabindex="-1">' in html
+    assert "button:focus-visible" in html
+    assert "select:focus-visible" in html
+    assert "input:focus-visible" in html
+    assert "#screenTitle:focus" in html
+    assert "captureFocusContext" in html
+    assert "restoreFocus" in html
+

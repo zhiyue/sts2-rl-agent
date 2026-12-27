@@ -14,6 +14,7 @@
       --text: #f2eee6;
       --muted: #b6afa4;
       --accent: #d6b461;
+      --focus: #f5d57a;
       --danger: #d46363;
       --ok: #75b77d;
     }
@@ -48,6 +49,17 @@
       background: #202020;
       color: var(--text);
       padding: 7px 8px;
+    }
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+    #screenTitle:focus {
+      outline: 2px solid var(--focus);
+      outline-offset: 4px;
+      border-radius: 4px;
     }
     .app {
       display: grid;
@@ -104,6 +116,21 @@
       color: #e8d49a;
       min-height: 40px;
     }
+    .alert {
+      margin-top: 10px;
+      padding: 10px;
+      border: 1px solid var(--danger);
+      background: #351b1b;
+      border-radius: 6px;
+      color: #ffd4d4;
+    }
+    .alert:empty {
+      margin: 0;
+      padding: 0;
+      border: 0;
+      min-height: 0;
+      overflow: hidden;
+    }
     .screen {
       min-width: 0;
       min-height: calc(100vh - 32px);
@@ -151,7 +178,7 @@
       display: grid;
       gap: 6px;
       overflow-x: auto;
-      padding-bottom: 8px;
+      padding: 4px 4px 8px;
     }
     .map:focus-visible {
       outline: 2px solid var(--accent);
@@ -247,14 +274,15 @@
         <input id="seed" inputmode="numeric" placeholder="Seed">
         <button class="primary" id="newRun">New Run</button>
       </div>
-      <div class="notice" id="last">Loading...</div>
+      <div class="notice" id="last" role="status" aria-live="polite" aria-atomic="true">Loading...</div>
+      <div class="alert" id="error" role="alert" aria-atomic="true"></div>
       <h3>Relics</h3>
       <div id="relics"></div>
     </aside>
     <main class="main">
       <section class="screen">
         <div class="topline">
-          <h2 id="screenTitle">Loading</h2>
+          <h2 id="screenTitle" tabindex="-1">Loading</h2>
           <div class="phase" id="phase"></div>
         </div>
         <div id="screen"></div>
@@ -271,30 +299,151 @@
   </div>
   <script>
     const $ = (id) => document.getElementById(id);
+    let lastScreen = null;
 
     async function api(path, options = {}) {
       const response = await fetch(path, options);
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(text || `Request failed (${response.status})`);
+      }
       return response.json();
     }
 
+    function showError(message) {
+      const errorEl = $("error");
+      const text = message || "Request failed.";
+      if (errorEl.textContent === text) {
+        errorEl.textContent = "";
+        queueMicrotask(() => {
+          errorEl.textContent = text;
+        });
+      } else {
+        errorEl.textContent = text;
+      }
+    }
+
+    function clearError() {
+      $("error").textContent = "";
+    }
+
+    function announceStatus(message) {
+      const statusEl = $("last");
+      if (statusEl.textContent === message) {
+        statusEl.textContent = "";
+        queueMicrotask(() => {
+          statusEl.textContent = message;
+        });
+      } else {
+        statusEl.textContent = message;
+      }
+    }
+
+    function focusElement(element) {
+      if (element && typeof element.focus === "function") {
+        element.focus({ preventScroll: false });
+      }
+    }
+
+    function captureFocusContext() {
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        return { region: "none" };
+      }
+      if (active.id === "character" || active.id === "seed") {
+        return { region: "sidebar-input", id: active.id };
+      }
+      if (active.id === "newRun") {
+        return { region: "sidebar-button", id: active.id };
+      }
+      if (active.id === "screenTitle") {
+        return { region: "screenTitle" };
+      }
+      for (const containerId of ["screen", "actions"]) {
+        const container = $(containerId);
+        if (container && container.contains(active)) {
+          const buttons = Array.from(container.querySelectorAll("button[data-action]"));
+          const button = active.closest("button[data-action]");
+          return {
+            region: containerId,
+            action: button ? button.dataset.action : null,
+            index: button ? buttons.indexOf(button) : -1,
+          };
+        }
+      }
+      return { region: "other" };
+    }
+
+    function restoreFocus(focusContext, { isTransition, isNewRun }) {
+      if (focusContext.region === "sidebar-input") {
+        return;
+      }
+      if (isTransition || isNewRun) {
+        focusElement($("screenTitle"));
+        return;
+      }
+      if (focusContext.region === "screen" || focusContext.region === "actions") {
+        const container = $(focusContext.region);
+        const buttons = container ? Array.from(container.querySelectorAll("button[data-action]")) : [];
+        if (focusContext.action !== null && focusContext.action !== undefined) {
+          const exact = buttons.find((btn) => btn.dataset.action === focusContext.action);
+          if (exact) {
+            focusElement(exact);
+            return;
+          }
+        }
+        if (buttons.length > 0) {
+          const clampedIndex = Math.max(0, Math.min(focusContext.index >= 0 ? focusContext.index : 0, buttons.length - 1));
+          focusElement(buttons[clampedIndex]);
+          return;
+        }
+        focusElement($("screenTitle"));
+        return;
+      }
+      if (focusContext.region === "screenTitle") {
+        focusElement($("screenTitle"));
+      }
+    }
+
     async function loadState() {
-      render(await api("/api/state"));
+      try {
+        render(await api("/api/state"));
+      } catch (error) {
+        showError(error.message);
+      }
     }
 
     async function newRun() {
-      const seed = $("seed").value.trim();
-      const params = new URLSearchParams({ character: $("character").value });
-      if (seed) params.set("seed", seed);
-      render(await api(`/api/new?${params}`, { method: "POST" }));
+      try {
+        const seed = $("seed").value.trim();
+        const params = new URLSearchParams({ character: $("character").value });
+        if (seed) params.set("seed", seed);
+        render(await api(`/api/new?${params}`, { method: "POST" }), { isNewRun: true });
+      } catch (error) {
+        showError(error.message);
+      }
     }
 
     async function takeAction(index) {
-      render(await api(`/api/action?index=${index}`, { method: "POST" }));
+      try {
+        render(await api(`/api/action?index=${index}`, { method: "POST" }));
+      } catch (error) {
+        showError(error.message);
+      }
     }
 
-    function render(state) {
-      $("character").value = state.character;
+    function render(state, options = {}) {
+      const { isNewRun = false } = options;
+      const focusContext = captureFocusContext();
+      const nextScreen = { type: state.screen.type, title: state.screen.title };
+      const isTransition = lastScreen !== null
+        && (lastScreen.type !== nextScreen.type || lastScreen.title !== nextScreen.title);
+      lastScreen = nextScreen;
+
+      clearError();
+      if (focusContext.region !== "sidebar-input" || focusContext.id !== "character") {
+        $("character").value = state.character;
+      }
       $("summary").innerHTML = [
         ["Character", state.character],
         ["Seed", state.seed],
@@ -304,7 +453,7 @@
         ["Gold", state.gold],
         ["Deck", state.deck_size],
       ].map(([k, v]) => `<div class="stat"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`).join("");
-      $("last").textContent = state.last_description || (state.is_over ? (state.player_won ? "You win." : "You died.") : "Choose an action.");
+      const statusText = state.last_description || (state.is_over ? (state.player_won ? "You win." : "You died.") : "Choose an action.");
       $("phase").textContent = state.phase_label;
       $("screenTitle").textContent = state.screen.title;
       $("screen").innerHTML = renderScreen(state.screen);
@@ -320,6 +469,9 @@
       $("relics").innerHTML = state.relics.length ? state.relics.map((r) => `<span class="pill">${escapeHtml(r)}</span>`).join("") : `<span class="muted">None</span>`;
       $("deck").innerHTML = state.inventory.deck.map((card) => `<div class="card-row">${escapeHtml(card)}</div>`).join("");
       $("potions").innerHTML = state.inventory.potions.length ? state.inventory.potions.map((p) => `<span class="pill">${escapeHtml(p.name)}</span>`).join("") : `<span class="muted">None</span>`;
+
+      restoreFocus(focusContext, { isTransition, isNewRun });
+      announceStatus(statusText);
     }
 
     function renderScreen(screen) {
@@ -427,9 +579,7 @@
     }
 
     $("newRun").addEventListener("click", newRun);
-    loadState().catch((error) => {
-      $("last").textContent = error.message;
-    });
+    loadState();
   </script>
 </body>
 </html>
