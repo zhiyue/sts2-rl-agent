@@ -668,3 +668,19 @@ def test_build_allowed_hosts_for_explicit_host_and_allowlist() -> None:
         "[::1]:8765",
         "mybox.local:8765",
     })
+
+
+def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
+    from sts2_env.web.play_run import STATIC_DIR
+
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+
+    assert 'id="last" role="status" aria-live="polite" aria-atomic="true"' in html
+    assert 'id="error" role="alert" aria-atomic="true"' in html
+    assert '<h2 id="screenTitle" tabindex="-1">' in html
+    assert "button:focus-visible" in html
+    assert "select:focus-visible" in html
+    assert "input:focus-visible" in html
+    assert "#screenTitle:focus" in html
+    assert "captureFocusContext" in html
+    assert "restoreFocus" in html
