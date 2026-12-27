@@ -684,3 +684,18 @@ def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
     assert "#screenTitle:focus" in html
     assert "captureFocusContext" in html
     assert "restoreFocus" in html
+
+
+def test_web_play_run_html_uses_in_place_reconciliation_and_a11y_regions() -> None:
+    from sts2_env.web.play_run import STATIC_DIR
+
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+
+    assert 'id="last" role="status" aria-live="polite" aria-atomic="true"' in html
+    assert 'id="error" role="alert"' in html
+    assert 'id="screenTitle" tabindex="-1"' in html
+    assert ":focus-visible" in html
+    assert "#screenTitle:focus" in html
+    assert ".innerHTML" not in html
+    assert "reconcileChildren" in html
+    assert "handleDelegatedActionClick" in html
