@@ -130,14 +130,96 @@ def find_matching_segments(starting_map_point: MapPoint) -> list[list[tuple]]:
     """C# MapPathPruning.FindMatchingSegments: duplicate segment groups in
     SortedDictionary (ordinal key) order. GetDuplicateSegments keeps only
     buckets holding MORE THAN ONE segment."""
-    segments: dict[str, list[tuple]] = {}
-    for path in find_all_paths(starting_map_point):
-        _add_segments_to_dictionary(path, segments)
-    return [
-        segments[key]
-        for key in sorted(segments.keys())
-        if len(segments[key]) > 1
-    ]
+    boss_type = MapPointType.BOSS
+    boss_type_value = boss_type.value
+    can_reach_boss: dict[int, bool] = {}
+    valid_children: dict[int, tuple[tuple[MapPoint, int, int, bool, int, int], ...]] = {}
+    type_values: dict[int, int] = {}
+    reachable_starts: list[MapPoint] = []
+
+    def _collect(point: MapPoint) -> bool:
+        pid = id(point)
+        cached = can_reach_boss.get(pid)
+        if cached is not None:
+            return cached
+        if point.point_type == boss_type:
+            can_reach_boss[pid] = True
+            valid_children[pid] = ()
+            type_values[pid] = boss_type_value
+            return True
+        can_reach_boss[pid] = False
+        kept: list[tuple[MapPoint, int, int, bool, int, int]] = []
+        for child in point.children:
+            if _collect(child):
+                cid = id(child)
+                coord = child.coord
+                kept.append((
+                    child,
+                    cid,
+                    type_values[cid],
+                    len(child.parents) >= 2,
+                    coord.col,
+                    coord.row,
+                ))
+        if kept:
+            can_reach_boss[pid] = True
+            valid_children[pid] = tuple(kept)
+            type_values[pid] = point.point_type.value
+            if _is_valid_segment_start(point):
+                reachable_starts.append(point)
+            return True
+        return False
+
+    if not _collect(starting_map_point):
+        return []
+
+    duplicate_buckets: list[tuple[str, list[tuple[MapPoint, ...]]]] = []
+    row0_buckets: dict[tuple[int, ...], list[tuple[MapPoint, ...]]] | None = None
+
+    for start in reachable_starts:
+        if start.coord.row == 0:
+            if row0_buckets is None:
+                row0_buckets = {}
+            start_buckets = row0_buckets
+        else:
+            start_buckets = {}
+
+        path: list[MapPoint] = [start]
+        type_seq: list[int] = [type_values[id(start)]]
+
+        def _dfs(node_id: int, depth: int) -> None:
+            next_depth = depth + 1
+            for child, cid, ctype, cvalid_end, ccol, crow in valid_children[node_id]:
+                path.append(child)
+                type_seq.append(ctype)
+                if next_depth >= 2 and cvalid_end:
+                    key = (ccol, crow, *type_seq)
+                    bucket = start_buckets.get(key)
+                    if bucket is None:
+                        start_buckets[key] = [tuple(path)]
+                    else:
+                        segment = tuple(path)
+                        if not _any_overlapping_segments(bucket, segment):
+                            bucket.append(segment)
+                if valid_children[cid]:
+                    _dfs(cid, next_depth)
+                path.pop()
+                type_seq.pop()
+
+        _dfs(id(start), 0)
+
+        if start.coord.row != 0:
+            for bucket in start_buckets.values():
+                if len(bucket) > 1:
+                    duplicate_buckets.append((_segment_key(bucket[0]), bucket))
+
+    if row0_buckets is not None:
+        for bucket in row0_buckets.values():
+            if len(bucket) > 1:
+                duplicate_buckets.append((_segment_key(bucket[0]), bucket))
+
+    duplicate_buckets.sort(key=lambda item: item[0])
+    return [bucket for _, bucket in duplicate_buckets]
 
 
 def find_all_paths(current_map_point: MapPoint) -> list[list[MapPoint]]:
