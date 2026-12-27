@@ -429,3 +429,17 @@ def test_web_play_run_html_has_explicit_labels_for_run_setup_controls() -> None:
     assert parser.labels_by_for.get("character")
     assert parser.labels_by_for.get("seed")
 
+
+def test_web_ui_html_declares_live_regions_and_focus_hooks() -> None:
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+
+    assert 'id="last" role="status" aria-live="polite" aria-atomic="true"' in html
+    assert 'id="error" role="alert" aria-atomic="true"' in html
+    assert '<h2 id="screenTitle" tabindex="-1">' in html
+    assert "button:focus-visible" in html
+    assert "select:focus-visible" in html
+    assert "input:focus-visible" in html
+    assert "#screenTitle:focus" in html
+    assert "captureFocusContext" in html
+    assert "restoreFocus" in html
+
