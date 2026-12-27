@@ -42,6 +42,7 @@ def train(args):
         print("Install with: pip install 'sts2-rl-agent[train]'")
         sys.exit(1)
 
+    from sts2_env.bridge.model_io import save_safe_checkpoint, write_sha256_file
     from sts2_env.gym_env.combat_env import STS2CombatEnv
 
     print(f"Training MaskablePPO on STS2 combat")
@@ -110,11 +111,25 @@ def train(args):
     )
     elapsed = time.perf_counter() - start
 
-    # Save final model
-    final_path = str(output_dir / "final_model")
-    model.save(final_path)
+    # Save final model and emit companion SHA-256 integrity digests
+    final_path = output_dir / "final_model"
+    model.save(str(final_path))
+    final_zip_path = final_path.with_suffix(".zip")
+    final_sha256_path, final_digest = write_sha256_file(final_zip_path)
+
+    best_zip_path = output_dir / "best_model" / "best_model.zip"
+    if best_zip_path.is_file():
+        write_sha256_file(best_zip_path)
+
+    safe_checkpoint_dir = None
+    if args.export_safe_checkpoint:
+        safe_checkpoint_dir = save_safe_checkpoint(model, output_dir / "final_model_safe")
+
     print(f"\nTraining complete in {elapsed:.1f}s")
-    print(f"Final model saved to: {final_path}")
+    print(f"Final model saved to: {final_zip_path}")
+    print(f"Final model SHA-256 ({final_sha256_path}): {final_digest}")
+    if safe_checkpoint_dir is not None:
+        print(f"Safe checkpoint exported to: {safe_checkpoint_dir}")
     print(f"Best model saved to: {output_dir / 'best_model'}")
 
     # Quick evaluation
@@ -180,6 +195,8 @@ def main():
                         help="Episodes per evaluation (default: 20)")
     parser.add_argument("--output-dir", type=str, default="output/combat_ppo",
                         help="Output directory (default: output/combat_ppo)")
+    parser.add_argument("--export-safe-checkpoint", action="store_true",
+                        help="Also export a safe weight-only safetensors + JSON checkpoint")
     args = parser.parse_args()
     train(args)
 
