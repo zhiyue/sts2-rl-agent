@@ -1,12 +1,26 @@
 """Tests for the local full-run web UI state surface."""
 
+from contextlib import contextmanager
+import http.client
+import json
+import re
+import socket
+import threading
+from typing import Iterator
+
 import sts2_env.events  # noqa: F401
 
 from sts2_env.core.enums import RoomType
 from sts2_env.potions.base import create_potion
 from sts2_env.run.events import get_event
 from sts2_env.run.run_manager import RunManager
-from sts2_env.web.play_run import RunSession, serialize_run
+from sts2_env.web.play_run import (
+    PlayRunServer,
+    RunSession,
+    TOKEN_HEADER,
+    make_server,
+    serialize_run,
+)
 
 
 FULL_RUN_FLOW_SEED = 123
@@ -416,4 +430,267 @@ def test_web_play_run_html_uses_in_place_reconciliation_and_a11y_regions() -> No
     assert ".innerHTML" not in html
     assert "reconcileChildren" in html
     assert "handleDelegatedActionClick" in html
+
+
+@contextmanager
+def _running_server(host: str = "127.0.0.1") -> Iterator[PlayRunServer]:
+    server = make_server(host, 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _http_request(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    host_header: str | None = None,
+    include_host: bool = True,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest(method, path, skip_host=True)
+        if include_host:
+            conn.putheader("Host", host_header if host_header is not None else f"127.0.0.1:{port}")
+        for key, value in (headers or {}).items():
+            conn.putheader(key, value)
+        conn.endheaders()
+        resp = conn.getresponse()
+        body = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, body
+    finally:
+        conn.close()
+
+
+def test_web_http_index_injects_per_launch_token_with_no_store() -> None:
+    with _running_server() as server:
+        status, headers, body = _http_request(server.server_port, "GET", "/")
+
+        assert status == 200
+        assert "no-store" in headers.get("cache-control", "")
+        html_text = body.decode("utf-8")
+        match = re.search(r'<meta name="sts2-token" content="([^"]+)">', html_text)
+        assert match is not None
+        assert match.group(1) == server.auth_token
+        assert "__STS2_TOKEN__" not in html_text
+
+
+def test_web_http_legitimate_gameplay_flow_and_token_not_leaked_in_state() -> None:
+    with _running_server() as server:
+        token_headers = {TOKEN_HEADER: server.auth_token}
+
+        status, _, body = _http_request(
+            server.server_port,
+            "POST",
+            "/api/new?character=Ironclad&seed=1111",
+            headers=token_headers,
+        )
+        assert status == 200
+        new_state = json.loads(body)
+        assert new_state["character"] == "Ironclad"
+        assert new_state["seed"] == 1111
+        assert new_state["screen"]["title"] == "Neow"
+
+        status, _, body = _http_request(
+            server.server_port,
+            "GET",
+            "/api/state",
+            headers=token_headers,
+        )
+        assert status == 200
+        assert server.auth_token not in body.decode("utf-8")
+        state = json.loads(body)
+        assert state["character"] == "Ironclad"
+        assert state["seed"] == 1111
+
+        status, _, body = _http_request(
+            server.server_port,
+            "POST",
+            "/api/action?index=0",
+            headers=token_headers,
+        )
+        assert status == 200
+        after_action = json.loads(body)
+        assert after_action["screen"]["title"] != "Neow"
+
+
+def test_web_http_rejects_missing_and_wrong_tokens_without_mutating_session() -> None:
+    with _running_server() as server:
+        valid_headers = {TOKEN_HEADER: server.auth_token}
+
+        status, _, _ = _http_request(
+            server.server_port,
+            "POST",
+            "/api/new?character=Ironclad&seed=1111",
+            headers=valid_headers,
+        )
+        assert status == 200
+
+        for headers in ({}, {TOKEN_HEADER: "wrong-token"}):
+            get_status, _, _ = _http_request(server.server_port, "GET", "/api/state", headers=headers)
+            assert get_status == 403
+
+            new_status, _, _ = _http_request(
+                server.server_port,
+                "POST",
+                "/api/new?character=Silent&seed=4242",
+                headers=headers,
+            )
+            assert new_status == 403
+
+            action_status, _, _ = _http_request(
+                server.server_port,
+                "POST",
+                "/api/action?index=0",
+                headers=headers,
+            )
+            assert action_status == 403
+
+        # Verify RunSession is completely unchanged
+        status, _, body = _http_request(server.server_port, "GET", "/api/state", headers=valid_headers)
+        assert status == 200
+        state = json.loads(body)
+        assert state["character"] == "Ironclad"
+        assert state["seed"] == 1111
+        assert state["screen"]["title"] == "Neow"
+
+
+def test_web_http_rejects_cross_site_post_csrf_probe() -> None:
+    with _running_server() as server:
+        valid_headers = {TOKEN_HEADER: server.auth_token}
+
+        status, _, _ = _http_request(
+            server.server_port,
+            "POST",
+            "/api/new?character=Ironclad&seed=1111",
+            headers=valid_headers,
+        )
+        assert status == 200
+
+        # Cross-site POST without token (CORS simple request)
+        csrf_status, _, _ = _http_request(
+            server.server_port,
+            "POST",
+            "/api/new?character=Silent&seed=4242",
+            headers={
+                "Origin": "https://untrusted.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert csrf_status == 403
+
+        # Original Ironclad/1111 run must be intact
+        status, _, body = _http_request(server.server_port, "GET", "/api/state", headers=valid_headers)
+        assert status == 200
+        state = json.loads(body)
+        assert state["character"] == "Ironclad"
+        assert state["seed"] == 1111
+
+
+def test_web_http_rejects_untrusted_host_headers_dns_rebinding_probe() -> None:
+    with _running_server() as server:
+        valid_headers = {TOKEN_HEADER: server.auth_token}
+        port = server.server_port
+
+        status, _, _ = _http_request(
+            port,
+            "POST",
+            "/api/new?character=Ironclad&seed=1111",
+            headers=valid_headers,
+        )
+        assert status == 200
+
+        bad_hosts = [
+            f"untrusted.example:{port}",
+            f"127.0.0.1:{port + 1}",
+            "untrusted.example",
+            "",
+        ]
+        for bad_host in bad_hosts:
+            root_status, _, root_body = _http_request(port, "GET", "/", host_header=bad_host)
+            assert root_status in {403, 421}
+            assert server.auth_token not in root_body.decode("utf-8", errors="replace")
+
+            state_status, _, _ = _http_request(
+                port,
+                "GET",
+                "/api/state",
+                headers=valid_headers,
+                host_header=bad_host,
+            )
+            assert state_status in {403, 421}
+
+            post_status, _, _ = _http_request(
+                port,
+                "POST",
+                "/api/new?character=Silent&seed=4242",
+                headers=valid_headers,
+                host_header=bad_host,
+            )
+            assert post_status in {403, 421}
+
+        # Missing Host header must also be rejected
+        missing_host_status, _, _ = _http_request(
+            port,
+            "GET",
+            "/api/state",
+            headers=valid_headers,
+            include_host=False,
+        )
+        assert missing_host_status in {403, 421}
+
+        # Duplicate Host headers must also be rejected
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            raw = (
+                f"GET /api/state HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Host: untrusted.example:{port}\r\n"
+                f"{TOKEN_HEADER}: {server.auth_token}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(raw)
+            response_line = sock.recv(4096).decode("ascii", errors="replace").splitlines()[0]
+            assert " 403 " in response_line or " 421 " in response_line
+
+        # Original Ironclad/1111 run must be intact
+        status, _, body = _http_request(port, "GET", "/api/state", headers=valid_headers)
+        assert status == 200
+        state = json.loads(body)
+        assert state["character"] == "Ironclad"
+        assert state["seed"] == 1111
+
+
+def test_web_http_tokens_are_unique_per_server_instance() -> None:
+    with _running_server() as server_a, _running_server() as server_b:
+        assert server_a.auth_token
+        assert server_b.auth_token
+        assert server_a.auth_token != server_b.auth_token
+
+        status, _, _ = _http_request(
+            server_b.server_port,
+            "GET",
+            "/api/state",
+            headers={TOKEN_HEADER: server_a.auth_token},
+        )
+        assert status == 403
+
+
+def test_web_ui_html_sends_token_header_and_handles_403_reload_prompt() -> None:
+    from sts2_env.web.play_run import STATIC_DIR
+
+    html = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+
+    assert '<meta name="sts2-token" content="__STS2_TOKEN__">' in html
+    assert "X-STS2-Token" in html
+    assert "response.status === 403" in html
+    assert "Reload this page" in html
+
 

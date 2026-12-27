@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import random
+import secrets
+import socket
 import threading
 import webbrowser
 from http import HTTPStatus
@@ -38,6 +41,8 @@ from sts2_env.run.shop import is_shop_entry_available
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+TOKEN_HEADER = "X-STS2-Token"
+HTML_TOKEN_PLACEHOLDER = "__STS2_TOKEN__"
 STATE_SESSION_ID = "default"
 START_PHASE = "START"
 START_PHASE_LABEL = "Start"
@@ -571,28 +576,102 @@ def _inventory(mgr: RunManager) -> dict:
     }
 
 
+def _format_host_header(host: str, port: int) -> str:
+    normalized = host.strip().strip("[]").lower()
+    if ":" in normalized:
+        host_part = f"[{normalized}]"
+    else:
+        host_part = normalized
+    return f"{host_part}:{port}"
+
+
+def _build_allowed_hosts(host: str, port: int) -> frozenset[str]:
+    normalized = host.strip().strip("[]").lower()
+    loopback_hosts = ("127.0.0.1", "localhost", "::1")
+    if normalized in loopback_hosts:
+        candidate_hosts: list[str] = list(loopback_hosts)
+    elif normalized in {"", "0.0.0.0", "::"}:
+        candidate_hosts = [*loopback_hosts, "0.0.0.0"]
+        hostname = socket.gethostname().strip().lower()
+        if hostname:
+            candidate_hosts.append(hostname)
+    else:
+        candidate_hosts = [normalized]
+
+    allowed: set[str] = set()
+    for candidate in candidate_hosts:
+        allowed.add(_format_host_header(candidate, port))
+        if port == 80:
+            allowed.add(f"[{candidate}]" if ":" in candidate else candidate)
+    return frozenset(allowed)
+
+
+class PlayRunServer(ThreadingHTTPServer):
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[BaseHTTPRequestHandler]) -> None:
+        self.auth_token = secrets.token_urlsafe(32)
+        self.session = RunSession()
+        super().__init__(server_address, RequestHandlerClass)
+        bound_host = server_address[0]
+        self.allowed_hosts = _build_allowed_hosts(bound_host, self.server_port)
+
+
 class PlayRunHandler(BaseHTTPRequestHandler):
     session = RunSession()
 
+    def _active_session(self) -> RunSession:
+        return getattr(self.server, "session", self.session)
+
+    def _validate_host(self) -> bool:
+        allowed_hosts: frozenset[str] | None = getattr(self.server, "allowed_hosts", None)
+        if allowed_hosts is None:
+            return True
+        host_headers = self.headers.get_all("Host")
+        if not host_headers or len(host_headers) != 1:
+            self._send_text(HTTPStatus.FORBIDDEN, "Forbidden: missing or invalid Host header.")
+            return False
+        request_host = host_headers[0].strip().lower()
+        if request_host not in allowed_hosts:
+            self._send_text(HTTPStatus.FORBIDDEN, "Forbidden: untrusted Host header.")
+            return False
+        return True
+
+    def _validate_token(self) -> bool:
+        expected_token: str | None = getattr(self.server, "auth_token", None)
+        if not expected_token:
+            return True
+        provided = self.headers.get(TOKEN_HEADER)
+        if not provided or not secrets.compare_digest(provided, expected_token):
+            self._send_text(HTTPStatus.FORBIDDEN, "Forbidden: invalid or missing session token.")
+            return False
+        return True
+
     def do_GET(self) -> None:
+        if not self._validate_host():
+            return
         path = urlparse(self.path).path
         if path == "/":
-            self._send_file(STATIC_DIR / "play_run.html", "text/html; charset=utf-8")
+            self._send_index_html()
             return
         if path == "/api/state":
-            self._send_json(self.session.state())
+            if not self._validate_token():
+                return
+            self._send_json(self._active_session().state())
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._validate_host():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/new":
+            if not self._validate_token():
+                return
             query = parse_qs(parsed.query)
             seed = _optional_int(query.get("seed", [""])[0])
             ascension = _optional_int(query.get("ascension", ["0"])[0]) or 0
             character = query.get("character", [CHARACTERS[DEFAULT_CHARACTER_INDEX]])[0]
             skip_neow = query.get("skip_neow", ["0"])[0] in {"1", "true", "yes"}
-            self._send_json(self.session.start(
+            self._send_json(self._active_session().start(
                 character=character,
                 seed=seed,
                 ascension=ascension,
@@ -600,9 +679,11 @@ class PlayRunHandler(BaseHTTPRequestHandler):
             ))
             return
         if parsed.path == "/api/action":
+            if not self._validate_token():
+                return
             query = parse_qs(parsed.query)
             action_index = _optional_int(query.get("index", ["-1"])[0])
-            self._send_json(self.session.take_action(action_index if action_index is not None else -1))
+            self._send_json(self._active_session().take_action(action_index if action_index is not None else -1))
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -613,6 +694,28 @@ class PlayRunHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(self, status: HTTPStatus, message: str) -> None:
+        body = message.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_index_html(self) -> None:
+        template = (STATIC_DIR / "play_run.html").read_text(encoding="utf-8")
+        token = getattr(self.server, "auth_token", "")
+        rendered = template.replace(HTML_TOKEN_PLACEHOLDER, html.escape(token, quote=True), 1)
+        body = rendered.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -633,8 +736,8 @@ def _optional_int(value: str) -> int | None:
         return None
 
 
-def make_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), PlayRunHandler)
+def make_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> PlayRunServer:
+    return PlayRunServer((host, port), PlayRunHandler)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -648,7 +751,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     server = make_server(args.host, args.port)
-    url = f"http://{args.host}:{args.port}/"
+    url = f"http://{args.host}:{server.server_port}/"
     print(f"Serving STS2 full-run web UI at {url}")
     if args.open:
         webbrowser.open(url)
